@@ -21,8 +21,9 @@
 #include "hal/cache_hal.h"
 #include "hal/wdt_hal.h"
 #include "soc/soc.h"
+#include "p4_trap.h"
 
-#define LOADER_VERSION "0.2.0"
+#define LOADER_VERSION "0.3.0"
 
 #define PSRAM_LOW       SOC_EXTRAM_LOW
 #define PSRAM_HIGH      SOC_EXTRAM_HIGH
@@ -427,6 +428,9 @@ void IRAM_ATTR start_cpu0(void)
     if (!loader_psram_exec_test()) {
         loader_fail("PSRAM execution test failed");
     }
+
+    p4_trap_init();
+    p4_trap_test();
 
     esp_rom_printf("\n[TEST] SUCCESS\n");
     esp_rom_printf(

@@ -1,6 +1,17 @@
+set(P4_BSP_DIR
+    "${CMAKE_CURRENT_LIST_DIR}/../../../bsp/esp32p4"
+)
+
 idf_component_register(
-    SRCS "loader.c"
-    INCLUDE_DIRS "."
+    SRCS
+        "loader.c"
+        "${P4_BSP_DIR}/src/p4_trap.c"
+        "${P4_BSP_DIR}/src/p4_trap_entry.S"
+
+    INCLUDE_DIRS
+        "."
+        "${P4_BSP_DIR}/include"
+
     REQUIRES
         esp_system
         esp_rom
