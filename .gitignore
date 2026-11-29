@@ -34,3 +34,6 @@ __pycache__/
 /bootloader/esp32p4/*.bak
 /bootloader/esp32p4/main/*.bak
 /backups/
+
+# Local BSP backups
+/bsp/**/*.bak
