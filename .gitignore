@@ -37,3 +37,6 @@ __pycache__/
 
 # Local BSP backups
 /bsp/**/*.bak
+
+# Local BSP backups
+/bsp/**/*.bak
