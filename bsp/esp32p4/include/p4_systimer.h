@@ -98,5 +98,18 @@ void p4_systimer_irq_test(void);
 
 bool p4_systimer_irq_handler(uint32_t mcause);
 
+/* One-shot clockevent interface */
+
+#define P4_SYSTIMER_MIN_DELTA    160ULL
+#define P4_SYSTIMER_MAX_DELTA    ((1ULL << 51) - 1ULL)
+
+#define P4_SYSTIMER_EVENT_OK       0
+#define P4_SYSTIMER_EVENT_INVAL   -22
+#define P4_SYSTIMER_EVENT_EXPIRED -62
+
+int p4_systimer_set_next_event(uint64_t delta);
+void p4_systimer_cancel_event(void);
+void p4_systimer_oneshot_test(void);
+
 #endif
 

@@ -744,4 +744,518 @@ void IRAM_ATTR p4_systimer_irq_test(void)
     esp_rom_printf("[TIMER] PERIODIC SUCCESS\n");
 }
 
+static inline uint32_t p4_systimer_irq_save(void)
+{
+    uint32_t flags;
+
+    __asm__ volatile (
+        "csrrci %0, mstatus, 8"
+        : "=r"(flags)
+        :
+        : "memory"
+    );
+
+    return flags;
+}
+
+static inline void p4_systimer_irq_restore(
+    uint32_t flags)
+{
+    if (flags & 8U) {
+        __asm__ volatile (
+            "csrsi mstatus, 8" ::: "memory"
+        );
+    }
+}
+
+static volatile uint64_t timer_oneshot_target;
+
+static int IRAM_ATTR p4_systimer_arm_absolute(
+    uint64_t target)
+{
+    uint64_t now;
+    uint64_t remaining;
+    uint32_t config;
+
+    /* Caller must have interrupts disabled */
+    p4_systimer_stop();
+
+    target &= P4_SYSTIMER_COUNTER_MASK;
+
+    now = p4_systimer_read();
+
+    remaining = (target - now) &
+                P4_SYSTIMER_COUNTER_MASK;
+
+    if (remaining == 0 ||
+        remaining > P4_SYSTIMER_MAX_DELTA) {
+
+        return P4_SYSTIMER_EVENT_EXPIRED;
+    }
+
+    /* Select UNIT0 and one-shot mode */
+    config = p4_mmio_read32(
+        P4_SYSTIMER_TARGET0_CONF
+    );
+
+    config &= ~(P4_SYSTIMER_UNIT_SEL |
+                P4_SYSTIMER_PERIOD_MODE |
+                P4_SYSTIMER_PERIOD_MASK);
+
+    p4_mmio_write32(
+        P4_SYSTIMER_TARGET0_CONF,
+        config
+    );
+
+    /* Write absolute 52-bit target */
+    p4_mmio_write32(
+        P4_SYSTIMER_TARGET0_HI,
+        (uint32_t)(target >> 32) &
+        P4_SYSTIMER_HIGH_MASK
+    );
+
+    p4_mmio_write32(
+        P4_SYSTIMER_TARGET0_LO,
+        (uint32_t)target
+    );
+
+    p4_mmio_fence();
+
+    /* Commit comparator value */
+    p4_mmio_write32(
+        P4_SYSTIMER_COMP0_LOAD,
+        1U
+    );
+
+    p4_mmio_fence();
+
+    p4_systimer_ack();
+
+    timer_irq_count = 0;
+    timer_irq_goal = 1;
+    timer_irq_mcause = 0;
+    timer_irq_level = 0;
+
+    timer_first_tick = 0;
+    timer_last_tick = 0;
+    timer_oneshot_target = target;
+
+    /* Enable interrupt delivery */
+    p4_systimer_set_bits(
+        P4_SYSTIMER_INT_ENA,
+        P4_SYSTIMER_ALARM0
+    );
+
+    p4_clic_enable(P4_SYSTIMER_TARGET0_IRQ);
+
+    p4_systimer_set_bits(
+        P4_SYSTIMER_CONF,
+        P4_SYSTIMER_TARGET0_EN
+    );
+
+    /* Detect a deadline missed during programming */
+    now = p4_systimer_read();
+
+    remaining = (target - now) &
+                P4_SYSTIMER_COUNTER_MASK;
+
+    if (remaining == 0 ||
+        remaining > P4_SYSTIMER_MAX_DELTA) {
+
+        if (!(p4_mmio_read32(P4_SYSTIMER_INT_RAW) &
+              P4_SYSTIMER_ALARM0)) {
+
+            p4_systimer_stop();
+
+            return P4_SYSTIMER_EVENT_EXPIRED;
+        }
+    }
+
+    return P4_SYSTIMER_EVENT_OK;
+}
+
+int IRAM_ATTR p4_systimer_set_next_event(
+    uint64_t delta)
+{
+    uint32_t flags;
+    uint64_t target;
+    int result;
+
+    if (delta < P4_SYSTIMER_MIN_DELTA ||
+        delta > P4_SYSTIMER_MAX_DELTA) {
+
+        return P4_SYSTIMER_EVENT_INVAL;
+    }
+
+    flags = p4_systimer_irq_save();
+
+    target = (p4_systimer_read() + delta) &
+             P4_SYSTIMER_COUNTER_MASK;
+
+    result = p4_systimer_arm_absolute(target);
+
+    p4_systimer_irq_restore(flags);
+
+    return result;
+}
+
+void IRAM_ATTR p4_systimer_cancel_event(void)
+{
+    uint32_t flags;
+
+    flags = p4_systimer_irq_save();
+
+    p4_systimer_stop();
+
+    p4_systimer_irq_restore(flags);
+}
+
+static uint64_t IRAM_ATTR
+p4_systimer_read_atomic(void)
+{
+    uint32_t flags;
+    uint64_t value;
+
+    flags = p4_systimer_irq_save();
+
+    value = p4_systimer_read();
+
+    p4_systimer_irq_restore(flags);
+
+    return value;
+}
+
+static void IRAM_ATTR p4_systimer_wait_ticks(
+    uint64_t ticks)
+{
+    uint64_t start = p4_systimer_read_atomic();
+
+    while (((p4_systimer_read_atomic() - start) &
+            P4_SYSTIMER_COUNTER_MASK) < ticks) {
+
+        __asm__ volatile ("nop");
+    }
+}
+
+static void IRAM_ATTR p4_systimer_wait_event(void)
+{
+    uint64_t start;
+    uint64_t elapsed;
+
+    start = p4_systimer_read_atomic();
+
+    __asm__ volatile (
+        "csrsi mstatus, 8" ::: "memory"
+    );
+
+    while (timer_irq_count == 0) {
+
+        elapsed =
+            (p4_systimer_read_atomic() - start) &
+            P4_SYSTIMER_COUNTER_MASK;
+
+        if (elapsed > P4_SYSTIMER_FREQ)
+            p4_systimer_fatal("One-shot IRQ timeout");
+    }
+
+    __asm__ volatile (
+        "csrci mstatus, 8" ::: "memory"
+    );
+
+    if (timer_irq_count != 1)
+        p4_systimer_fatal("Unexpected one-shot count");
+
+    if (!(timer_irq_mcause & P4_MCAUSE_INTERRUPT))
+        p4_systimer_fatal("Invalid one-shot cause");
+
+    if ((timer_irq_mcause & P4_MCAUSE_CODE_MASK) !=
+        P4_SYSTIMER_TARGET0_IRQ) {
+
+        p4_systimer_fatal("Invalid one-shot IRQ");
+    }
+
+    if (timer_irq_level !=
+        P4_CLIC_ENCODE_LEVEL(
+            P4_SYSTIMER_IRQ_PRIORITY)) {
+
+        p4_systimer_fatal("Invalid one-shot MIL");
+    }
+
+    if (p4_mmio_read32(P4_SYSTIMER_CONF) &
+        P4_SYSTIMER_TARGET0_EN) {
+
+        p4_systimer_fatal("Alarm still enabled");
+    }
+
+    if (p4_mmio_read32(P4_SYSTIMER_INT_ENA) &
+        P4_SYSTIMER_ALARM0) {
+
+        p4_systimer_fatal("Alarm IRQ still enabled");
+    }
+}
+
+static void IRAM_ATTR p4_systimer_test_delay(
+    uint32_t delay_us)
+{
+    uint64_t delta;
+    uint64_t latency;
+    uint64_t target;
+    uint32_t old_level;
+
+    __asm__ volatile (
+        "csrci mstatus, 8" ::: "memory"
+    );
+
+    delta = (uint64_t)delay_us * 16ULL;
+
+    esp_rom_printf(
+        "\n[TIMER] One-shot delay: %u us\n",
+        delay_us
+    );
+
+    old_level = p4_clic_get_level();
+
+    if (p4_systimer_set_next_event(delta) !=
+        P4_SYSTIMER_EVENT_OK) {
+
+        p4_systimer_fatal("One-shot arm failed");
+    }
+
+    target = timer_oneshot_target;
+
+    p4_systimer_wait_event();
+
+    latency = (timer_last_tick - target) &
+              P4_SYSTIMER_COUNTER_MASK;
+
+    /* Initial ISR latency tolerance: 50 us */
+    if (latency > 800ULL)
+        p4_systimer_fatal("One-shot latency exceeded");
+
+    if (p4_clic_get_level() != old_level)
+        p4_systimer_fatal("One-shot MIL not restored");
+
+    esp_rom_printf(
+        "[TIMER] Received interrupts: %u\n",
+        timer_irq_count
+    );
+
+    p4_systimer_print_counter(
+        "[TIMER] Programmed target: ", target
+    );
+
+    p4_systimer_print_counter(
+        "[TIMER] Captured counter:  ", timer_last_tick
+    );
+
+    esp_rom_printf(
+        "[TIMER] Latency: %u ticks\n",
+        (uint32_t)latency
+    );
+
+    esp_rom_printf(
+        "[TIMER] Latency: %u ns (approx)\n",
+        (uint32_t)((latency * 125ULL) / 2ULL)
+    );
+
+    esp_rom_printf("[TIMER] One-shot timing OK\n");
+}
+
+static void IRAM_ATTR
+p4_systimer_test_reprogram(void)
+{
+    uint64_t old_target;
+    uint64_t latency;
+
+    __asm__ volatile (
+        "csrci mstatus, 8" ::: "memory"
+    );
+
+    if (p4_systimer_set_next_event(1600000ULL) !=
+        P4_SYSTIMER_EVENT_OK) {
+
+        p4_systimer_fatal("Initial arm failed");
+    }
+
+    old_target = timer_oneshot_target;
+
+    if (p4_systimer_set_next_event(160000ULL) !=
+        P4_SYSTIMER_EVENT_OK) {
+
+        p4_systimer_fatal("Reprogramming failed");
+    }
+
+    p4_systimer_wait_event();
+
+    latency =
+        (timer_last_tick - timer_oneshot_target) &
+        P4_SYSTIMER_COUNTER_MASK;
+
+    if (latency > 800ULL)
+        p4_systimer_fatal("Reprogram timing mismatch");
+
+    /* Wait beyond the original deadline */
+    __asm__ volatile (
+        "csrsi mstatus, 8" ::: "memory"
+    );
+
+    p4_systimer_wait_ticks(1760000ULL);
+
+    __asm__ volatile (
+        "csrci mstatus, 8" ::: "memory"
+    );
+
+    if (timer_irq_count != 1)
+        p4_systimer_fatal("Old event was delivered");
+
+    if (p4_mmio_read32(P4_SYSTIMER_INT_RAW) &
+        P4_SYSTIMER_ALARM0) {
+
+        p4_systimer_fatal("Unexpected old alarm");
+    }
+
+    p4_systimer_print_counter(
+        "[TIMER] Original target: ", old_target
+    );
+
+    p4_systimer_print_counter(
+        "[TIMER] New target:      ", timer_oneshot_target
+    );
+
+    esp_rom_printf(
+        "[TIMER-10] Dynamic reprogramming OK\n"
+    );
+}
+
+static void IRAM_ATTR
+p4_systimer_test_cancel(void)
+{
+    __asm__ volatile (
+        "csrci mstatus, 8" ::: "memory"
+    );
+
+    if (p4_systimer_set_next_event(160000ULL) !=
+        P4_SYSTIMER_EVENT_OK) {
+
+        p4_systimer_fatal("Cancel test arm failed");
+    }
+
+    p4_systimer_cancel_event();
+
+    __asm__ volatile (
+        "csrsi mstatus, 8" ::: "memory"
+    );
+
+    /* Wait 20 ms for a cancelled 10 ms event */
+    p4_systimer_wait_ticks(320000ULL);
+
+    __asm__ volatile (
+        "csrci mstatus, 8" ::: "memory"
+    );
+
+    if (timer_irq_count != 0)
+        p4_systimer_fatal("Cancelled event delivered");
+
+    if (p4_mmio_read32(P4_SYSTIMER_INT_RAW) &
+        P4_SYSTIMER_ALARM0) {
+
+        p4_systimer_fatal("Cancelled alarm pending");
+    }
+
+    esp_rom_printf(
+        "[TIMER-11] Event cancellation OK\n"
+    );
+}
+
+static void IRAM_ATTR
+p4_systimer_test_expired(void)
+{
+    uint64_t target;
+
+    __asm__ volatile (
+        "csrci mstatus, 8" ::: "memory"
+    );
+
+    if (p4_systimer_set_next_event(0) !=
+        P4_SYSTIMER_EVENT_INVAL) {
+
+        p4_systimer_fatal("Zero delta accepted");
+    }
+
+    if (p4_systimer_set_next_event(
+            P4_SYSTIMER_MAX_DELTA + 1ULL) !=
+        P4_SYSTIMER_EVENT_INVAL) {
+
+        p4_systimer_fatal("Invalid delta accepted");
+    }
+
+    target = (p4_systimer_read() - 1600ULL) &
+             P4_SYSTIMER_COUNTER_MASK;
+
+    if (p4_systimer_arm_absolute(target) !=
+        P4_SYSTIMER_EVENT_EXPIRED) {
+
+        p4_systimer_fatal("Expired deadline accepted");
+    }
+
+    esp_rom_printf(
+        "[TIMER-13] Expired deadline rejected\n"
+    );
+}
+
+void IRAM_ATTR p4_systimer_oneshot_test(void)
+{
+    esp_rom_printf(
+        "\n[TIMER] Starting one-shot tests\n"
+    );
+
+    p4_systimer_test_delay(100U);
+
+    esp_rom_printf(
+        "[TIMER-09] Single interrupt OK\n"
+    );
+
+    p4_systimer_test_reprogram();
+
+    p4_systimer_test_cancel();
+
+    p4_systimer_test_delay(1000U);
+    p4_systimer_test_delay(10000U);
+    p4_systimer_test_delay(100000U);
+
+    esp_rom_printf(
+        "[TIMER-12] Variable intervals OK\n"
+    );
+
+    p4_systimer_test_expired();
+
+    p4_systimer_cancel_event();
+
+    timer_irq_count = 0;
+
+    __asm__ volatile (
+        "csrsi mstatus, 8" ::: "memory"
+    );
+
+    p4_systimer_wait_ticks(3200000ULL);
+
+    __asm__ volatile (
+        "csrci mstatus, 8" ::: "memory"
+    );
+
+    if (timer_irq_count != 0 ||
+        p4_clic_is_pending(P4_SYSTIMER_TARGET0_IRQ) ||
+        (p4_mmio_read32(P4_SYSTIMER_INT_RAW) &
+         P4_SYSTIMER_ALARM0)) {
+
+        p4_systimer_fatal("Spurious timer interrupt");
+    }
+
+    esp_rom_printf(
+        "[TIMER-14] No spurious interrupts\n"
+    );
+
+    esp_rom_printf("[TIMER] ONESHOT SUCCESS\n");
+}
+
 

@@ -442,6 +442,8 @@ void IRAM_ATTR start_cpu0(void)
 
     p4_systimer_irq_init();
     p4_systimer_irq_test();
+    
+    p4_systimer_oneshot_test();
 
     esp_rom_printf("\n[TEST] SUCCESS\n");
     esp_rom_printf(
