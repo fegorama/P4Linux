@@ -1,0 +1,445 @@
+
+/*
+ * P4Linux Loader v0.2.0
+ *
+ * Target: Espressif ESP32-P4
+ * Architecture: RISC-V RV32
+ *
+ * Native Linux bootloader.
+ * No FreeRTOS scheduler execution.
+ */
+
+#include <stdint.h>
+#include <stddef.h>
+#include <stdbool.h>
+
+#include "esp_attr.h"
+#include "esp_rom_sys.h"
+#include "esp_psram.h"
+#include "esp_private/esp_psram_extram.h"
+
+#include "hal/cache_hal.h"
+#include "hal/wdt_hal.h"
+#include "soc/soc.h"
+
+#define LOADER_VERSION "0.2.0"
+
+#define PSRAM_LOW       SOC_EXTRAM_LOW
+#define PSRAM_HIGH      SOC_EXTRAM_HIGH
+#define SCAN_STEP       4096U
+
+#define CACHE_LINE_SIZE 64U
+#define TEST_SIZE       4096U
+#define TEST_WORDS      (TEST_SIZE / sizeof(uint32_t))
+
+#define RV32_ADD_A0     0x00B50533U
+#define RV32_SUB_A0     0x40B50533U
+#define RV32_RET        0x00008067U
+#define RV32_NOP        0x00000013U
+
+#define READ_CSR(reg)                         \
+    ({                                        \
+        uint32_t value;                       \
+        __asm__ volatile (                    \
+            "csrr %0, " #reg                  \
+            : "=r"(value));                   \
+        value;                                \
+    })
+
+/*
+ * Reserved PSRAM memory.
+ * No heap allocation required.
+ */
+EXT_RAM_BSS_ATTR
+static volatile uint32_t psram_test_area[TEST_WORDS]
+    __attribute__((aligned(128)));
+
+typedef int (*rv32_test_fn_t)(int, int);
+
+static void IRAM_ATTR __attribute__((noreturn))
+loader_halt(void)
+{
+    __asm__ volatile (
+        "csrci mstatus, 8"
+        ::: "memory"
+    );
+
+    for (;;) {
+        __asm__ volatile("wfi");
+    }
+}
+
+static void IRAM_ATTR loader_fail(const char *reason)
+{
+    esp_rom_printf("[ERROR] %s\n", reason);
+    esp_rom_printf("[TEST] FAILED\n");
+
+    loader_halt();
+}
+
+static void IRAM_ATTR loader_disable_watchdog(void)
+{
+    wdt_hal_context_t rtc_wdt_ctx =
+        RWDT_HAL_CONTEXT_DEFAULT();
+
+    wdt_hal_write_protect_disable(&rtc_wdt_ctx);
+    wdt_hal_disable(&rtc_wdt_ctx);
+    wdt_hal_write_protect_enable(&rtc_wdt_ctx);
+
+    esp_rom_printf("[WDT] RTC watchdog disabled\n");
+}
+
+static void IRAM_ATTR loader_banner(void)
+{
+    esp_rom_printf(
+        "\n"
+        "====================================\n"
+        " P4Linux Loader v" LOADER_VERSION "\n"
+        "====================================\n"
+        "\n"
+        "Target       : ESP32-P4\n"
+        "Architecture : RISC-V RV32\n"
+        "Runtime      : Bare metal\n"
+        "Linux target : 6.18 NOMMU\n"
+        "\n"
+    );
+}
+
+static void IRAM_ATTR loader_cpu_info(void)
+{
+    esp_rom_printf("[CPU] mhartid  : 0x%08x\n",
+                   READ_CSR(mhartid));
+
+    esp_rom_printf("[CPU] misa     : 0x%08x\n",
+                   READ_CSR(misa));
+
+    esp_rom_printf("[CPU] mvendorid: 0x%08x\n",
+                   READ_CSR(mvendorid));
+
+    esp_rom_printf("[CPU] marchid  : 0x%08x\n",
+                   READ_CSR(marchid));
+
+    esp_rom_printf("[CPU] mimpid   : 0x%08x\n",
+                   READ_CSR(mimpid));
+
+    esp_rom_printf("[CPU] mstatus  : 0x%08x\n",
+                   READ_CSR(mstatus));
+
+    esp_rom_printf("[CPU] mtvec    : 0x%08x\n",
+                   READ_CSR(mtvec));
+
+    esp_rom_printf("[CPU] mie      : 0x%08x\n",
+                   READ_CSR(mie));
+
+    esp_rom_printf("[CPU] mip      : 0x%08x\n",
+                   READ_CSR(mip));
+}
+
+static bool IRAM_ATTR loader_psram_detect(void)
+{
+    if (!esp_psram_is_initialized()) {
+        return false;
+    }
+
+    size_t size = esp_psram_get_size();
+
+    if (size == 0) {
+        return false;
+    }
+
+    esp_rom_printf(
+        "[PSRAM-01] Detected %u bytes (%u MiB)\n",
+        (unsigned int)size,
+        (unsigned int)(size / (1024U * 1024U))
+    );
+
+    return true;
+}
+
+static bool IRAM_ATTR loader_psram_mapping(void)
+{
+    uintptr_t first = 0;
+    uintptr_t last = 0;
+    uint32_t mapped_pages = 0;
+
+    for (uintptr_t addr = PSRAM_LOW;
+         addr < PSRAM_HIGH;
+         addr += SCAN_STEP) {
+
+        if (esp_psram_check_ptr_addr(
+                (const void *)addr)) {
+
+            if (first == 0) {
+                first = addr;
+            }
+
+            last = addr;
+            mapped_pages++;
+        }
+    }
+
+    if (mapped_pages == 0) {
+        return false;
+    }
+
+    esp_rom_printf(
+        "[PSRAM-02] First page : 0x%08x\n",
+        (uint32_t)first
+    );
+
+    esp_rom_printf(
+        "[PSRAM-02] Last page  : 0x%08x\n",
+        (uint32_t)last
+    );
+
+    esp_rom_printf(
+        "[PSRAM-02] Sampled mapped bytes: %u\n",
+        mapped_pages * SCAN_STEP
+    );
+
+    uintptr_t start = (uintptr_t)psram_test_area;
+    uintptr_t end = start + TEST_SIZE - 1U;
+
+    esp_rom_printf(
+        "[PSRAM-02] Test area  : 0x%08x\n",
+        (uint32_t)start
+    );
+
+    if (!esp_psram_check_ptr_addr((const void *)start) ||
+        !esp_psram_check_ptr_addr((const void *)end)) {
+        return false;
+    }
+
+    if ((start % CACHE_LINE_SIZE) != 0) {
+        return false;
+    }
+
+    esp_rom_printf("[PSRAM-02] Address mapping OK\n");
+
+    return true;
+}
+
+static bool IRAM_ATTR loader_cache_sync(
+    uintptr_t address,
+    size_t size)
+{
+    if ((address % CACHE_LINE_SIZE) != 0 ||
+        (size % CACHE_LINE_SIZE) != 0) {
+        return false;
+    }
+
+    __asm__ volatile("fence rw, rw" ::: "memory");
+
+    if (!cache_hal_writeback_addr(
+            (uint32_t)address, size)) {
+        return false;
+    }
+
+    __asm__ volatile("fence rw, rw" ::: "memory");
+
+    if (!cache_hal_invalidate_addr(
+            (uint32_t)address, size)) {
+        return false;
+    }
+
+    __asm__ volatile("fence rw, rw" ::: "memory");
+    __asm__ volatile("fence.i" ::: "memory");
+
+    return true;
+}
+
+static bool IRAM_ATTR loader_psram_rw_test(void)
+{
+    static const uint32_t patterns[] = {
+        0x00000000U,
+        0xFFFFFFFFU,
+        0xAAAAAAAAU,
+        0x55555555U,
+        0x12345678U,
+        0xDEADBEEFU
+    };
+
+    for (size_t p = 0;
+         p < sizeof(patterns) / sizeof(patterns[0]);
+         p++) {
+
+        for (size_t i = 0; i < TEST_WORDS; i++) {
+            psram_test_area[i] =
+                patterns[p] ^ (uint32_t)i;
+        }
+
+        if (!loader_cache_sync(
+                (uintptr_t)psram_test_area,
+                TEST_SIZE)) {
+            return false;
+        }
+
+        for (size_t i = 0; i < TEST_WORDS; i++) {
+
+            uint32_t expected =
+                patterns[p] ^ (uint32_t)i;
+
+            uint32_t actual = psram_test_area[i];
+
+            if (actual != expected) {
+                esp_rom_printf(
+                    "[PSRAM-03] Error at word %u\n",
+                    (unsigned int)i
+                );
+
+                return false;
+            }
+        }
+    }
+
+    esp_rom_printf("[PSRAM-03] Read/write OK\n");
+
+    return true;
+}
+
+static bool IRAM_ATTR loader_psram_exec_test(void)
+{
+    for (size_t i = 0;
+         i < CACHE_LINE_SIZE / sizeof(uint32_t);
+         i++) {
+        psram_test_area[i] = RV32_NOP;
+    }
+
+    psram_test_area[0] = RV32_ADD_A0;
+    psram_test_area[1] = RV32_RET;
+
+    if (!loader_cache_sync(
+            (uintptr_t)psram_test_area,
+            CACHE_LINE_SIZE)) {
+        return false;
+    }
+
+    esp_rom_printf(
+        "[PSRAM-04] Cache synchronization OK\n"
+    );
+
+    rv32_test_fn_t execute =
+        (rv32_test_fn_t)(uintptr_t)psram_test_area;
+
+    esp_rom_printf(
+        "[PSRAM-05] Executing code at 0x%08x\n",
+        (uint32_t)(uintptr_t)psram_test_area
+    );
+
+    int result = execute(20, 22);
+
+    esp_rom_printf(
+        "[PSRAM-05] ADD(20,22) = %d\n",
+        result
+    );
+
+    if (result != 42) {
+        return false;
+    }
+
+    /*
+     * Replace the ADD instruction with SUB.
+     * Execute again at the same address.
+     */
+    psram_test_area[0] = RV32_SUB_A0;
+
+    if (!loader_cache_sync(
+            (uintptr_t)psram_test_area,
+            CACHE_LINE_SIZE)) {
+        return false;
+    }
+
+    result = execute(20, 22);
+
+    esp_rom_printf(
+        "[PSRAM-06] SUB(20,22) = %d\n",
+        result
+    );
+
+    return result == -2;
+}
+
+static void IRAM_ATTR loader_pmp_dump(void)
+{
+    esp_rom_printf("[PSRAM-07] PMP registers\n");
+
+    esp_rom_printf("  pmpcfg0   : 0x%08x\n",
+                   READ_CSR(pmpcfg0));
+    esp_rom_printf("  pmpcfg1   : 0x%08x\n",
+                   READ_CSR(pmpcfg1));
+    esp_rom_printf("  pmpcfg2   : 0x%08x\n",
+                   READ_CSR(pmpcfg2));
+    esp_rom_printf("  pmpcfg3   : 0x%08x\n",
+                   READ_CSR(pmpcfg3));
+
+#define DUMP_PMP(n)                           \
+    esp_rom_printf("  pmpaddr" #n ": 0x%08x\n", \
+                   READ_CSR(pmpaddr##n))
+
+    DUMP_PMP(0);
+    DUMP_PMP(1);
+    DUMP_PMP(2);
+    DUMP_PMP(3);
+    DUMP_PMP(4);
+    DUMP_PMP(5);
+    DUMP_PMP(6);
+    DUMP_PMP(7);
+    DUMP_PMP(8);
+    DUMP_PMP(9);
+    DUMP_PMP(10);
+    DUMP_PMP(11);
+    DUMP_PMP(12);
+    DUMP_PMP(13);
+    DUMP_PMP(14);
+    DUMP_PMP(15);
+
+#undef DUMP_PMP
+}
+
+void start_cpu0(void)
+    __attribute__((noreturn));
+
+void IRAM_ATTR start_cpu0(void)
+{
+    __asm__ volatile (
+        "csrci mstatus, 8"
+        ::: "memory"
+    );
+
+    loader_disable_watchdog();
+    loader_banner();
+    loader_cpu_info();
+
+    if (!loader_psram_detect()) {
+        loader_fail("PSRAM not initialized");
+    }
+
+    if (!loader_psram_mapping()) {
+        loader_fail("Invalid PSRAM mapping");
+    }
+
+    if (!loader_psram_rw_test()) {
+        loader_fail("PSRAM read/write test failed");
+    }
+
+    loader_pmp_dump();
+
+    if (!loader_psram_exec_test()) {
+        loader_fail("PSRAM execution test failed");
+    }
+
+    esp_rom_printf("\n[TEST] SUCCESS\n");
+    esp_rom_printf(
+        "[LOADER] FreeRTOS scheduler not started\n"
+    );
+
+    esp_rom_printf("[LOADER] Halting CPU\n");
+
+    loader_halt();
+}
+
+void app_main(void)
+{
+    loader_fail("Unexpected app_main entry");
+}
+

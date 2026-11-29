@@ -26,3 +26,11 @@ __pycache__/
 # Preserve directory structure
 !.gitkeep
 /rootfs/overlay/usr/bin/p4hello
+/backups/
+
+# ESP32-P4 generated files
+/bootloader/esp32p4/build/
+/bootloader/esp32p4/sdkconfig.old
+/bootloader/esp32p4/*.bak
+/bootloader/esp32p4/main/*.bak
+/backups/
