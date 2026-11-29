@@ -51,5 +51,44 @@
 #define P4_SYSTIMER_COUNTER_MASK \
     ((1ULL << 52) - 1ULL)
 
+/* Hardware interrupt configuration */
+
+#define P4_SYSTIMER_TARGET0_SOURCE   53U
+#define P4_SYSTIMER_TARGET0_IRQ      27U
+#define P4_SYSTIMER_IRQ_PRIORITY     3U
+
+/* Clock control masks */
+
+#define P4_SYSTIMER_APB_CLK_MASK     (1UL << 23)
+#define P4_SYSTIMER_CLK_SRC_MASK     (1UL << 29)
+#define P4_SYSTIMER_CLK_GATE_MASK    (1UL << 30)
+#define P4_SYSTIMER_RESET_MASK       (1UL << 5)
+
+/* Test configuration */
+
+#define P4_SYSTIMER_TEST_HZ_LOW      10U
+#define P4_SYSTIMER_TEST_HZ_HIGH     100U
+
+#define P4_SYSTIMER_TIMEOUT          10000000U
+
+/* Public API */
+
+void p4_systimer_init(void);
+uint64_t p4_systimer_read(void);
+void p4_systimer_test(void);
+
+/* HP system clock controller */
+
+#define P4_HP_CLKRST_BASE       0x500E6000UL
+
+#define P4_HP_SOC_CLK_CTRL2     \
+    (P4_HP_CLKRST_BASE + 0x1C)
+
+#define P4_HP_PERI_CLK_CTRL21   \
+    (P4_HP_CLKRST_BASE + 0x98)
+
+#define P4_HP_RST_EN1           \
+    (P4_HP_CLKRST_BASE + 0xC4)
+
 #endif
 

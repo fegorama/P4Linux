@@ -9,6 +9,7 @@ idf_component_register(
         "${P4_BSP_DIR}/src/p4_trap_entry.S"
         "${P4_BSP_DIR}/src/p4_clic.c"
         "${P4_BSP_DIR}/src/p4_clic_vectors.S"
+	"${P4_BSP_DIR}/src/p4_systimer.c"
 
     INCLUDE_DIRS
         "."
