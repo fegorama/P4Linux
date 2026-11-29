@@ -7,6 +7,8 @@ idf_component_register(
         "loader.c"
         "${P4_BSP_DIR}/src/p4_trap.c"
         "${P4_BSP_DIR}/src/p4_trap_entry.S"
+        "${P4_BSP_DIR}/src/p4_clic.c"
+        "${P4_BSP_DIR}/src/p4_clic_vectors.S"
 
     INCLUDE_DIRS
         "."

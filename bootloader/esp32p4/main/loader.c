@@ -22,8 +22,9 @@
 #include "hal/wdt_hal.h"
 #include "soc/soc.h"
 #include "p4_trap.h"
+#include "p4_clic.h"
 
-#define LOADER_VERSION "0.3.0"
+#define LOADER_VERSION "0.4.0"
 
 #define PSRAM_LOW       SOC_EXTRAM_LOW
 #define PSRAM_HIGH      SOC_EXTRAM_HIGH
@@ -431,6 +432,9 @@ void IRAM_ATTR start_cpu0(void)
 
     p4_trap_init();
     p4_trap_test();
+
+    p4_clic_init();
+    p4_clic_test();
 
     esp_rom_printf("\n[TEST] SUCCESS\n");
     esp_rom_printf(

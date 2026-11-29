@@ -1,5 +1,6 @@
 
 #include "p4_trap.h"
+#include "p4_clic.h"
 
 #include "esp_attr.h"
 #include "esp_rom_sys.h"
@@ -91,17 +92,21 @@ void IRAM_ATTR p4_trap_handler(p4_trap_frame_t *frame)
 {
     uint32_t cause;
 
-    trap_count++;
-
     last_mcause  = frame->mcause;
     last_mepc    = frame->mepc;
     last_mtval   = frame->mtval;
     last_mstatus = frame->mstatus;
 
     if (frame->mcause & P4_MCAUSE_INTERRUPT) {
-        p4_trap_fatal();
-    }
 
+        if (!p4_clic_dispatch(frame->mcause))
+            p4_trap_fatal();
+
+        return;
+}
+
+    trap_count++;
+    
     cause = frame->mcause & P4_MCAUSE_REASON_MASK;
 
     switch (cause) {
