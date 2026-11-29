@@ -1,6 +1,7 @@
 #include "p4_clic.h"
 #include "p4_mmio.h"
 #include "p4_trap.h"
+#include "p4_systimer.h"
 
 #include "esp_attr.h"
 #include "esp_rom_sys.h"
@@ -186,25 +187,35 @@ bool IRAM_ATTR p4_clic_dispatch(uint32_t mcause)
 {
     uint32_t irq = mcause & P4_MCAUSE_CODE_MASK;
 
-    if (irq != P4_SW_INTR0_IRQ)
+    switch (irq) {
+
+    case P4_SW_INTR0_IRQ:
+
+        irq_mcause = mcause;
+        irq_level = p4_clic_get_level();
+
+        /* Acknowledge software interrupt */
+        p4_mmio_write32(P4_SW_INTR0_REG, 0);
+
+        p4_mmio_fence();
+
+        (void)p4_mmio_read32(P4_SW_INTR0_REG);
+
+        /* Software IRQ is a single-shot test */
+        p4_clic_disable(irq);
+
+        irq_count++;
+
+        return true;
+
+    case P4_SYSTIMER_TARGET0_IRQ:
+
+        return p4_systimer_irq_handler(mcause);
+
+    default:
+
         return false;
-
-    irq_mcause = mcause;
-    irq_level = p4_clic_get_level();
-
-    /* Acknowledge the level-triggered source */
-    p4_mmio_write32(P4_SW_INTR0_REG, 0);
-
-    p4_mmio_fence();
-
-    (void)p4_mmio_read32(P4_SW_INTR0_REG);
-
-    /* Prevent repeated delivery during this test */
-    p4_clic_disable(irq);
-
-    irq_count++;
-
-    return true;
+    }
 }
 
 void IRAM_ATTR p4_clic_test(void)

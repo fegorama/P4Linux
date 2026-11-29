@@ -1,5 +1,7 @@
 #include "p4_systimer.h"
 #include "p4_mmio.h"
+#include "p4_clic.h"
+#include "p4_trap.h"
 
 #include "esp_attr.h"
 #include "esp_rom_sys.h"
@@ -10,6 +12,25 @@ _Static_assert(
         ETS_SYSTIMER_TARGET0_INTR_SOURCE,
     "Invalid SYSTIMER interrupt source"
 );
+
+_Static_assert(
+    P4_SYSTIMER_TARGET0_IRQ >= P4_CLIC_EXT_OFFSET &&
+    P4_SYSTIMER_TARGET0_IRQ < P4_CLIC_IRQ_COUNT,
+    "Invalid SYSTIMER CLIC IRQ"
+);
+
+_Static_assert(
+    P4_SYSTIMER_TARGET0_IRQ != P4_SW_INTR0_IRQ,
+    "SYSTIMER IRQ conflicts with software IRQ"
+);
+
+static volatile uint32_t timer_irq_count;
+static volatile uint32_t timer_irq_goal;
+static volatile uint32_t timer_irq_mcause;
+static volatile uint32_t timer_irq_level;
+
+static volatile uint64_t timer_first_tick;
+static volatile uint64_t timer_last_tick;
 
 static IRAM_ATTR __attribute__((noreturn))
 void p4_systimer_fatal(const char *reason)
@@ -285,4 +306,442 @@ void IRAM_ATTR p4_systimer_test(void)
     esp_rom_printf("[TIMER] Frequency check OK\n");
     esp_rom_printf("[TIMER] COUNTER SUCCESS\n");
 }
+
+static void IRAM_ATTR p4_systimer_ack(void)
+{
+    p4_mmio_write32(
+        P4_SYSTIMER_INT_CLR,
+        P4_SYSTIMER_ALARM0
+    );
+
+    p4_mmio_fence();
+
+    (void)p4_mmio_read32(P4_SYSTIMER_INT_RAW);
+}
+
+static void IRAM_ATTR p4_systimer_stop(void)
+{
+    p4_systimer_clear_bits(
+        P4_SYSTIMER_CONF,
+        P4_SYSTIMER_TARGET0_EN
+    );
+
+    p4_systimer_clear_bits(
+        P4_SYSTIMER_INT_ENA,
+        P4_SYSTIMER_ALARM0
+    );
+
+    p4_clic_disable(P4_SYSTIMER_TARGET0_IRQ);
+
+    p4_systimer_ack();
+}
+
+void IRAM_ATTR p4_systimer_irq_init(void)
+{
+    uint32_t irq = P4_SYSTIMER_TARGET0_IRQ;
+    uint32_t route;
+    uint8_t attr;
+    uint8_t ctl;
+
+    __asm__ volatile ("csrci mstatus, 8" ::: "memory");
+
+    esp_rom_printf(
+        "\n[TIMER] Initializing TARGET0 interrupt\n"
+    );
+
+    p4_systimer_stop();
+
+    /* Check for interrupt routing conflicts */
+    for (uint32_t src = 0;
+         src < ETS_MAX_INTR_SOURCE;
+         src++) {
+
+        if (src == P4_SYSTIMER_TARGET0_SOURCE)
+            continue;
+
+        route = p4_mmio_read32(
+            P4_INT_MATRIX_REG(src)
+        );
+
+        if ((route & P4_INT_MATRIX_MASK) == irq)
+            p4_systimer_fatal("CLIC IRQ already routed");
+    }
+
+    /* Connect TARGET0 to CLIC */
+    route = p4_mmio_read32(
+        P4_INT_MATRIX_REG(P4_SYSTIMER_TARGET0_SOURCE)
+    );
+
+    route &= ~P4_INT_MATRIX_MASK;
+    route |= irq;
+
+    p4_mmio_write32(
+        P4_INT_MATRIX_REG(P4_SYSTIMER_TARGET0_SOURCE),
+        route
+    );
+
+    p4_mmio_fence();
+
+    route = p4_mmio_read32(
+        P4_INT_MATRIX_REG(P4_SYSTIMER_TARGET0_SOURCE)
+    );
+
+    if ((route & P4_INT_MATRIX_MASK) != irq)
+        p4_systimer_fatal("IRQ routing failed");
+
+    /* Level-triggered, hardware vectored */
+    attr = p4_mmio_read8(P4_CLIC_ATTR(irq));
+
+    attr &= ~(P4_CLIC_ATTR_TRIG_MASK |
+              P4_CLIC_ATTR_SHV);
+
+    attr |= P4_CLIC_ATTR_SHV;
+
+    p4_mmio_write8(P4_CLIC_ATTR(irq), attr);
+
+    p4_clic_set_priority(
+        irq,
+        P4_SYSTIMER_IRQ_PRIORITY
+    );
+
+    ctl = p4_mmio_read8(P4_CLIC_CTL(irq));
+
+    if ((ctl >> P4_CLIC_PRIORITY_SHIFT) !=
+        P4_SYSTIMER_IRQ_PRIORITY) {
+
+        p4_systimer_fatal("IRQ priority mismatch");
+    }
+
+    esp_rom_printf(
+        "[TIMER] Interrupt source: %u\n",
+        P4_SYSTIMER_TARGET0_SOURCE
+    );
+
+    esp_rom_printf(
+        "[TIMER] Matrix register: 0x%08x\n",
+        (uint32_t)P4_INT_MATRIX_REG(
+            P4_SYSTIMER_TARGET0_SOURCE
+        )
+    );
+
+    esp_rom_printf(
+        "[TIMER] CLIC IRQ: %u\n", irq
+    );
+
+    esp_rom_printf(
+        "[TIMER] IRQ priority: %u\n",
+        P4_SYSTIMER_IRQ_PRIORITY
+    );
+
+    esp_rom_printf("[TIMER-04] IRQ routing OK\n");
+}
+
+static void IRAM_ATTR p4_systimer_start_periodic(
+    uint32_t hz)
+{
+    uint32_t period;
+    uint32_t config;
+
+    if (hz == 0 || hz > P4_SYSTIMER_FREQ)
+        p4_systimer_fatal("Invalid frequency");
+
+    if ((P4_SYSTIMER_FREQ % hz) != 0)
+        p4_systimer_fatal("Non-integer period");
+
+    period = P4_SYSTIMER_FREQ / hz;
+
+    if (period == 0 ||
+        period > P4_SYSTIMER_PERIOD_MASK) {
+
+        p4_systimer_fatal("Invalid alarm period");
+    }
+
+    p4_systimer_stop();
+
+    config = p4_mmio_read32(
+        P4_SYSTIMER_TARGET0_CONF
+    );
+
+    config &= ~(P4_SYSTIMER_UNIT_SEL |
+                P4_SYSTIMER_PERIOD_MODE |
+                P4_SYSTIMER_PERIOD_MASK);
+
+    /* Select UNIT0 and periodic mode */
+    config |= P4_SYSTIMER_PERIOD_MODE;
+    config |= period;
+
+    p4_mmio_write32(
+        P4_SYSTIMER_TARGET0_CONF,
+        config
+    );
+
+    p4_mmio_fence();
+
+    /* Commit alarm configuration */
+    p4_mmio_write32(
+        P4_SYSTIMER_COMP0_LOAD,
+        1U
+    );
+
+    p4_mmio_fence();
+
+    config = p4_mmio_read32(
+        P4_SYSTIMER_TARGET0_CONF
+    );
+
+    if (!(config & P4_SYSTIMER_PERIOD_MODE))
+        p4_systimer_fatal("Periodic mode failed");
+
+    if (config & P4_SYSTIMER_UNIT_SEL)
+        p4_systimer_fatal("Incorrect counter selected");
+
+    if ((config & P4_SYSTIMER_PERIOD_MASK) != period)
+        p4_systimer_fatal("Period verification failed");
+
+    p4_systimer_ack();
+
+    p4_systimer_set_bits(
+        P4_SYSTIMER_INT_ENA,
+        P4_SYSTIMER_ALARM0
+    );
+
+    p4_clic_enable(P4_SYSTIMER_TARGET0_IRQ);
+
+    p4_systimer_set_bits(
+        P4_SYSTIMER_CONF,
+        P4_SYSTIMER_TARGET0_EN
+    );
+}
+
+bool IRAM_ATTR p4_systimer_irq_handler(
+    uint32_t mcause)
+{
+    uint64_t now;
+
+    if (!(mcause & P4_MCAUSE_INTERRUPT))
+        return false;
+
+    if ((mcause & P4_MCAUSE_CODE_MASK) !=
+        P4_SYSTIMER_TARGET0_IRQ) {
+
+        return false;
+    }
+
+    if (!(p4_mmio_read32(P4_SYSTIMER_INT_ST) &
+          P4_SYSTIMER_ALARM0)) {
+
+        return false;
+    }
+
+    /* Acknowledge level-triggered interrupt */
+    p4_systimer_ack();
+
+    now = p4_systimer_read();
+
+    timer_irq_mcause = mcause;
+    timer_irq_level = p4_clic_get_level();
+
+    if (timer_irq_count == 0)
+        timer_first_tick = now;
+
+    timer_last_tick = now;
+
+    timer_irq_count++;
+
+    /* Stop after the requested number of events */
+    if (timer_irq_count >= timer_irq_goal)
+        p4_systimer_stop();
+
+    return true;
+}
+
+static void IRAM_ATTR p4_systimer_test_periodic(
+    uint32_t hz,
+    uint32_t count)
+{
+    uint64_t start;
+    uint64_t elapsed;
+    uint64_t expected;
+    uint64_t tolerance;
+    uint64_t period;
+    uint64_t now;
+
+    uint32_t old_level;
+    uint32_t timeout;
+
+    __asm__ volatile ("csrci mstatus, 8" ::: "memory");
+
+    p4_systimer_stop();
+
+    timer_irq_count = 0;
+    timer_irq_goal = count;
+    timer_irq_mcause = 0;
+    timer_irq_level = 0;
+
+    timer_first_tick = 0;
+    timer_last_tick = 0;
+
+    period = P4_SYSTIMER_FREQ / hz;
+
+    esp_rom_printf(
+        "\n[TIMER] Periodic test: %u Hz\n", hz
+    );
+
+    esp_rom_printf(
+        "[TIMER] Period: %u ticks\n",
+        (uint32_t)period
+    );
+
+    esp_rom_printf(
+        "[TIMER] Expected interrupts: %u\n", count
+    );
+
+    old_level = p4_clic_get_level();
+
+    start = p4_systimer_read();
+
+    p4_systimer_start_periodic(hz);
+
+    __asm__ volatile ("csrsi mstatus, 8" ::: "memory");
+
+    /* Wait for completion, maximum 3 seconds */
+    while (timer_irq_count < count) {
+
+        /*
+         * Protect the shared snapshot registers
+         * against concurrent ISR access.
+         */
+        __asm__ volatile (
+            "csrci mstatus, 8" ::: "memory"
+        );
+
+        now = p4_systimer_read();
+
+        __asm__ volatile (
+            "csrsi mstatus, 8" ::: "memory"
+        );
+
+        if (((now - start) &
+             P4_SYSTIMER_COUNTER_MASK) >
+             (3ULL * P4_SYSTIMER_FREQ)) {
+
+            p4_systimer_fatal("Periodic IRQ timeout");
+        }
+    }
+
+    __asm__ volatile ("csrci mstatus, 8" ::: "memory");
+
+    p4_systimer_stop();
+
+    if (timer_irq_count != count)
+        p4_systimer_fatal("Unexpected IRQ count");
+
+    if (!(timer_irq_mcause & P4_MCAUSE_INTERRUPT))
+        p4_systimer_fatal("Invalid interrupt cause");
+
+    if ((timer_irq_mcause & P4_MCAUSE_CODE_MASK) !=
+        P4_SYSTIMER_TARGET0_IRQ) {
+
+        p4_systimer_fatal("Invalid interrupt number");
+    }
+
+    if (timer_irq_level !=
+        P4_CLIC_ENCODE_LEVEL(P4_SYSTIMER_IRQ_PRIORITY)) {
+
+        p4_systimer_fatal("Unexpected handler MIL");
+    }
+
+    if (p4_clic_get_level() != old_level)
+        p4_systimer_fatal("MIL restoration failed");
+
+    /*
+     * Measure the interval between first and last
+     * interrupts, excluding the initial alarm phase.
+     */
+    elapsed = (timer_last_tick - timer_first_tick) &
+              P4_SYSTIMER_COUNTER_MASK;
+
+    expected = period * (count - 1U);
+
+    /* Initial tolerance: +/- 1 percent */
+    tolerance = expected / 100ULL;
+
+    if (elapsed < expected - tolerance ||
+        elapsed > expected + tolerance) {
+
+        p4_systimer_fatal("Periodic timing mismatch");
+    }
+
+    timeout = P4_SYSTIMER_TIMEOUT;
+
+    while (p4_clic_is_pending(
+               P4_SYSTIMER_TARGET0_IRQ) &&
+           timeout) {
+
+        timeout--;
+    }
+
+    if (!timeout)
+        p4_systimer_fatal("IRQ remains pending");
+
+    if (p4_mmio_read32(P4_SYSTIMER_INT_RAW) &
+        P4_SYSTIMER_ALARM0) {
+
+        p4_systimer_fatal("Alarm remains pending");
+    }
+
+    esp_rom_printf(
+        "[TIMER] Received interrupts: %u\n",
+        timer_irq_count
+    );
+
+    esp_rom_printf(
+        "[TIMER] mcause: 0x%08x\n",
+        timer_irq_mcause
+    );
+
+    esp_rom_printf(
+        "[TIMER] Handler MIL: 0x%02x\n",
+        timer_irq_level
+    );
+
+    p4_systimer_print_counter(
+        "[TIMER] Expected interval: ", expected
+    );
+
+    p4_systimer_print_counter(
+        "[TIMER] Measured interval: ", elapsed
+    );
+
+    esp_rom_printf("[TIMER] Periodic timing OK\n");
+    esp_rom_printf("[TIMER] IRQ acknowledgement OK\n");
+    esp_rom_printf("[TIMER] Periodic test SUCCESS\n");
+}
+
+void IRAM_ATTR p4_systimer_irq_test(void)
+{
+    esp_rom_printf(
+        "\n[TIMER] Starting periodic alarm tests\n"
+    );
+
+    p4_systimer_test_periodic(
+        P4_SYSTIMER_TEST_HZ_LOW,
+        10U
+    );
+
+    esp_rom_printf("[TIMER-05] 10 Hz test OK\n");
+
+    p4_systimer_test_periodic(
+        P4_SYSTIMER_TEST_HZ_HIGH,
+        100U
+    );
+
+    esp_rom_printf("[TIMER-06] 100 Hz test OK\n");
+
+    esp_rom_printf("[TIMER-07] Timing validation OK\n");
+    esp_rom_printf("[TIMER-08] IRQ shutdown OK\n");
+
+    esp_rom_printf("[TIMER] PERIODIC SUCCESS\n");
+}
+
 

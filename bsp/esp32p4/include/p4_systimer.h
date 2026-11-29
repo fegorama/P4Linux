@@ -2,6 +2,7 @@
 #define P4_SYSTIMER_H
 
 #include <stdint.h>
+#include <stdbool.h>
 
 #define P4_SYSTIMER_BASE       0x500E2000UL
 #define P4_SYSTIMER_FREQ       16000000UL
@@ -89,6 +90,13 @@ void p4_systimer_test(void);
 
 #define P4_HP_RST_EN1           \
     (P4_HP_CLKRST_BASE + 0xC4)
+
+/* Periodic interrupt interface */
+
+void p4_systimer_irq_init(void);
+void p4_systimer_irq_test(void);
+
+bool p4_systimer_irq_handler(uint32_t mcause);
 
 #endif
 

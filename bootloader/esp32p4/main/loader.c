@@ -440,6 +440,9 @@ void IRAM_ATTR start_cpu0(void)
     p4_systimer_init();
     p4_systimer_test();
 
+    p4_systimer_irq_init();
+    p4_systimer_irq_test();
+
     esp_rom_printf("\n[TEST] SUCCESS\n");
     esp_rom_printf(
         "[LOADER] FreeRTOS scheduler not started\n"
