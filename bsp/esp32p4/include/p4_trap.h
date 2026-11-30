@@ -11,6 +11,12 @@
 #define P4_EXC_STORE_ACCESS      7
 #define P4_EXC_ECALL_U           8
 #define P4_EXC_ECALL_M           11
+#define P4_EXC_INSN_ACCESS       1
+#define P4_EXC_ILLEGAL_INSN      2
+#define P4_EXC_LOAD_ACCESS       5
+#define P4_EXC_STORE_ACCESS      7
+#define P4_EXC_ECALL_U           8
+#define P4_EXC_ECALL_M           11
 
 #define P4_MTVEC_CLIC_MODE       3
 

@@ -149,8 +149,17 @@ void IRAM_ATTR p4_trap_handler(p4_trap_frame_t *frame)
 
     switch (cause) {
 
+    case P4_EXC_INSN_ACCESS:
+    case P4_EXC_LOAD_ACCESS:
+    case P4_EXC_STORE_ACCESS:
+
+        if (!p4_user_handle_fault(frame))
+            p4_trap_fatal();
+
+        return;
+
     case P4_EXC_ECALL_U:
- 
+
         if (!p4_user_handle_ecall(frame))
             p4_trap_fatal();
 

@@ -30,6 +30,18 @@ static uintptr_t user_stack_top;
 static uintptr_t user_test_pc;
 static uintptr_t user_exit_pc;
 
+static uintptr_t user_data_base;
+
+static uintptr_t user_load_fault_pc;
+static uintptr_t user_load_resume_pc;
+
+static uintptr_t user_store_fault_pc;
+static uintptr_t user_store_resume_pc;
+
+static uintptr_t user_exec_resume_pc;
+
+static volatile uint32_t user_fault_count;
+
 static bool IRAM_ATTR p4_user_cache_sync(
     uintptr_t address,
     size_t size)
@@ -50,6 +62,131 @@ static bool IRAM_ATTR p4_user_cache_sync(
     __asm__ volatile ("fence.i" ::: "memory");
 
     return true;
+}
+
+bool IRAM_ATTR p4_user_handle_fault(
+    p4_trap_frame_t *frame)
+{
+    uint32_t cause =
+        frame->mcause & P4_MCAUSE_REASON_MASK;
+
+    if (!user_active)
+        return false;
+
+    if (frame->mcause & P4_MCAUSE_INTERRUPT)
+        return false;
+
+    if ((frame->mstatus & P4_USER_MPP_MASK) != 0)
+        return false;
+
+    if (user_ecall_count != 1)
+        return false;
+
+    if (frame->x[2] != user_stack_top)
+        return false;
+
+    if ((uintptr_t)frame !=
+            p4_user_machine_sp - P4_TRAP_FRAME_SIZE)
+        return false;
+
+    if (READ_CSR(mscratch) != 0)
+        return false;
+
+    switch (cause) {
+
+    case P4_EXC_LOAD_ACCESS:
+	if (frame->mtval != 0x48020000U)
+            return false;
+
+        if (user_fault_count != 0)
+            return false;
+
+        if (frame->mepc != user_load_fault_pc)
+            return false;
+
+        if (frame->x[5] != 0x48020000U)
+            return false;
+
+        esp_rom_printf(
+            "[USER-08] Unauthorized read denied\n");
+
+        esp_rom_printf(
+            "  mcause: 0x%08x\n", frame->mcause);
+
+        esp_rom_printf(
+            "  mepc  : 0x%08x\n", frame->mepc);
+
+        esp_rom_printf(
+            "  mtval : 0x%08x\n", frame->mtval);
+
+        frame->mepc = user_load_resume_pc;
+
+        user_fault_count++;
+
+        return true;
+
+    case P4_EXC_STORE_ACCESS:
+        if (frame->mtval != user_code_base)
+            return false;
+
+        if (user_fault_count != 1)
+            return false;
+
+        if (frame->mepc != user_store_fault_pc)
+            return false;
+
+        if (frame->x[5] != user_code_base)
+            return false;
+
+        esp_rom_printf(
+            "[USER-09] Write to RX region denied\n");
+
+        esp_rom_printf(
+            "  mcause: 0x%08x\n", frame->mcause);
+
+        esp_rom_printf(
+            "  mepc  : 0x%08x\n", frame->mepc);
+
+        esp_rom_printf(
+            "  mtval : 0x%08x\n", frame->mtval);
+
+        frame->mepc = user_store_resume_pc;
+
+        user_fault_count++;
+
+        return true;
+
+    case P4_EXC_INSN_ACCESS:
+        if (frame->mtval != user_data_base)
+            return false;
+
+        if (user_fault_count != 2)
+            return false;
+
+        if (frame->mepc != user_data_base)
+            return false;
+
+        esp_rom_printf(
+            "[USER-10] Execution from RW region denied\n");
+
+        esp_rom_printf(
+            "  mcause: 0x%08x\n", frame->mcause);
+
+        esp_rom_printf(
+            "  mepc  : 0x%08x\n", frame->mepc);
+
+        esp_rom_printf(
+            "  mtval : 0x%08x\n", frame->mtval);
+
+        frame->mepc = user_exec_resume_pc;
+
+        user_fault_count++;
+
+        return true;
+
+    default:
+        return false;
+    }
 }
 
 bool IRAM_ATTR p4_user_handle_ecall(
@@ -134,6 +271,10 @@ bool IRAM_ATTR p4_user_handle_ecall(
         if (user_ecall_count != 1)
             return false;
 
+        if (frame->x[10] == 0 &&
+            user_fault_count != 3)
+            return false;
+
         if (frame->mepc != user_exit_pc)
             return false;
 
@@ -206,7 +347,55 @@ bool IRAM_ATTR p4_user_test(
     if (READ_CSR(mscratch) != 0)
         return false;
 
+/*
+ * This experimental payload uses
+ * fixed physical addresses.
+ */
+
+if (code_base != 0x48010000U ||
+    data_base != 0x48000000U || 
+    region_size != 0x10000U)
+        return false;
+
     user_code_base = code_base;
+    user_data_base = data_base;
+
+    if (user_code_base != 0x48010000U ||
+        user_data_base != 0x48000000U)
+        return false;
+
+    esp_rom_printf(
+        "[USER] Code base: 0x%08x\n",
+        (uint32_t)user_code_base);
+
+    esp_rom_printf(
+        "[USER] Data base: 0x%08x\n",
+        (uint32_t)user_data_base);
+
+    user_load_fault_pc =
+        code_base +
+        ((uintptr_t)p4_user_load_fault -
+         payload_start);
+
+    user_load_resume_pc =
+        code_base +
+        ((uintptr_t)p4_user_load_resume -
+         payload_start);
+
+    user_store_fault_pc =
+        code_base +
+        ((uintptr_t)p4_user_store_fault -
+         payload_start);
+
+    user_store_resume_pc =
+        code_base +
+        ((uintptr_t)p4_user_store_resume -
+         payload_start);
+
+    user_exec_resume_pc =
+        code_base +
+        ((uintptr_t)p4_user_exec_resume -
+         payload_start);
 
     user_stack_top =
         (data_base + region_size) & ~(uintptr_t)15U;
@@ -233,6 +422,21 @@ bool IRAM_ATTR p4_user_test(
     if (!p4_user_cache_sync(code_base, sync_size))
         return false;
 
+    /*
+     * Prepare a valid RET instruction in
+     * the non-executable data region.
+     */
+
+    volatile uint32_t *data_instruction =
+        (volatile uint32_t *)data_base;
+
+    *data_instruction = 0x00008067U;
+ 
+    if (!p4_user_cache_sync(
+            data_base,
+            P4_USER_CACHE_LINE))
+        return false;
+
     esp_rom_printf(
         "\n[USER] Starting native U-mode test\n");
 
@@ -256,6 +460,7 @@ bool IRAM_ATTR p4_user_test(
     user_ecall_count = 0;
     user_result = 0;
     user_exit_status = UINT32_MAX;
+    user_fault_count = 0;
 
     user_active = true;
 
@@ -266,6 +471,7 @@ bool IRAM_ATTR p4_user_test(
 
     if (user_active ||
         user_ecall_count != 2 ||
+	user_fault_count != 3 ||
         user_result != 42 ||
         user_exit_status != 0 ||
         result != 0)
@@ -273,6 +479,13 @@ bool IRAM_ATTR p4_user_test(
 
     if (READ_CSR(mscratch) != 0)
         return false;
+
+    esp_rom_printf(
+        "[USER] PMP faults handled: %u\n",
+        user_fault_count);
+
+    esp_rom_printf(
+        "[PMP] ACCESS PROTECTION SUCCESS\n");
 
     esp_rom_printf(
         "[USER-07] Controlled return to M-mode OK\n");

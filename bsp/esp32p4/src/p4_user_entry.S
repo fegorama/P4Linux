@@ -159,24 +159,36 @@ p4_user_machine_resume:
 
 /*
  * Relocatable user payload.
- * No external references.
+ * Native U-mode and PMP validation.
  */
 
     .balign 4
 
     .global p4_user_payload_start
     .global p4_user_payload_end
+
     .global p4_user_ecall_test
     .global p4_user_ecall_exit
 
+    .global p4_user_load_fault
+    .global p4_user_load_resume
+
+    .global p4_user_store_fault
+    .global p4_user_store_resume
+
+    .global p4_user_exec_resume
+
 p4_user_payload_start:
+
+    /*
+     * USER-01 through USER-06:
+     * arithmetic, stack and syscall.
+     */
 
     li a0, 20
     li a1, 22
 
     add a0, a0, a1
-
-    /* Exercise user stack */
 
     addi sp, sp, -16
 
@@ -188,19 +200,74 @@ p4_user_payload_start:
 
     addi sp, sp, 16
 
-    /* First syscall */
-
     li a7, P4_USER_SYS_TEST
 
 p4_user_ecall_test:
 
     ecall
 
-    /* Verify syscall return value */
-
     li t0, 43
 
     bne a0, t0, .Luser_failure
+
+    /*
+     * USER-08:
+     * Read outside authorized PSRAM.
+     */
+
+    li t0, 0x48020000
+
+p4_user_load_fault:
+
+    lw t1, 0(t0)
+
+    /*
+     * Reaching this instruction means
+     * that PMP did not deny the read.
+     */
+
+    j .Luser_failure
+
+p4_user_load_resume:
+
+    /*
+     * USER-09:
+     * Write into RX code region.
+     *
+     * Write the original first instruction
+     * to avoid destructive code corruption
+     * if PMP unexpectedly permits access.
+     */
+
+    li t0, 0x48010000
+    li t1, 0x01400513
+
+p4_user_store_fault:
+
+    sw t1, 0(t0)
+
+    j .Luser_failure
+
+p4_user_store_resume:
+
+    /*
+     * USER-10:
+     * Execute from RW data region.
+     */
+
+    li t0, 0x48000000
+
+    jalr ra, 0(t0)
+
+    /*
+     * The data region contains RET.
+     * Returning here means execution
+     * was incorrectly permitted.
+     */
+
+    j .Luser_failure
+
+p4_user_exec_resume:
 
     li a0, 0
 
@@ -217,8 +284,6 @@ p4_user_ecall_test:
 p4_user_ecall_exit:
 
     ecall
-
-    /* Exit syscall must never return here */
 
 .Luser_halt:
 

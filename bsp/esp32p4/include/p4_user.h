@@ -20,20 +20,42 @@
 
 extern const uint8_t p4_user_payload_start[];
 extern const uint8_t p4_user_payload_end[];
+
 extern const uint8_t p4_user_ecall_test[];
 extern const uint8_t p4_user_ecall_exit[];
 
+/* PMP fault test labels */
+
+extern const uint8_t p4_user_load_fault[];
+extern const uint8_t p4_user_load_resume[];
+
+extern const uint8_t p4_user_store_fault[];
+extern const uint8_t p4_user_store_resume[];
+
+extern const uint8_t p4_user_exec_resume[];
+
 extern uint32_t p4_user_machine_sp;
 
-int p4_user_enter(uintptr_t entry, uintptr_t stack_top);
+int p4_user_enter(
+    uintptr_t entry,
+    uintptr_t stack_top
+);
 
 void p4_user_machine_resume(void);
 
-bool p4_user_handle_ecall(p4_trap_frame_t *frame);
+bool p4_user_handle_ecall(
+    p4_trap_frame_t *frame
+);
 
-bool p4_user_test(uintptr_t code_base,
-                  uintptr_t data_base,
-                  size_t region_size);
+bool p4_user_handle_fault(
+    p4_trap_frame_t *frame
+);
+
+bool p4_user_test(
+    uintptr_t code_base,
+    uintptr_t data_base,
+    size_t region_size
+);
 
 #endif
 #endif
