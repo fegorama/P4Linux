@@ -1,0 +1,293 @@
+#include "p4_user.h"
+
+#include "esp_attr.h"
+#include "esp_rom_sys.h"
+#include "hal/cache_hal.h"
+
+#define READ_CSR(csr)                     \
+    ({                                    \
+        uint32_t value;                   \
+        __asm__ volatile ("csrr %0, " #csr \
+                          : "=r"(value)); \
+        value;                            \
+    })
+
+#define P4_USER_CACHE_LINE 64U
+
+uint32_t p4_user_machine_sp;
+
+extern uint32_t p4_trap_kernel_tp;
+
+static volatile bool user_active;
+
+static volatile uint32_t user_ecall_count;
+static volatile uint32_t user_result;
+static volatile uint32_t user_exit_status;
+
+static uintptr_t user_code_base;
+static uintptr_t user_stack_top;
+
+static uintptr_t user_test_pc;
+static uintptr_t user_exit_pc;
+
+static bool IRAM_ATTR p4_user_cache_sync(
+    uintptr_t address,
+    size_t size)
+{
+    __asm__ volatile ("fence rw, rw" ::: "memory");
+
+    if (!cache_hal_writeback_addr(
+            (uint32_t)address, size))
+        return false;
+
+    __asm__ volatile ("fence rw, rw" ::: "memory");
+
+    if (!cache_hal_invalidate_addr(
+            (uint32_t)address, size))
+        return false;
+
+    __asm__ volatile ("fence rw, rw" ::: "memory");
+    __asm__ volatile ("fence.i" ::: "memory");
+
+    return true;
+}
+
+bool IRAM_ATTR p4_user_handle_ecall(
+    p4_trap_frame_t *frame)
+{
+    uint32_t syscall = frame->x[17];
+
+    if (!user_active)
+        return false;
+
+    if ((frame->mstatus & P4_USER_MPP_MASK) != 0)
+        return false;
+
+    if ((frame->mcause & P4_MCAUSE_REASON_MASK)
+            != P4_EXC_ECALL_U)
+        return false;
+
+    if (frame->x[2] != user_stack_top)
+        return false;
+
+    if ((uintptr_t)frame !=
+            p4_user_machine_sp - P4_TRAP_FRAME_SIZE)
+        return false;
+
+    if (READ_CSR(mscratch) != 0)
+        return false;
+
+    switch (syscall) {
+
+    case P4_USER_SYS_TEST:
+
+        if (user_ecall_count != 0)
+            return false;
+
+        if (frame->mepc != user_test_pc)
+            return false;
+
+        if (frame->x[10] != 42)
+            return false;
+
+        user_result = frame->x[10];
+        user_ecall_count++;
+
+        esp_rom_printf(
+            "[USER-03] U-mode transition OK\n");
+
+        esp_rom_printf(
+            "[USER-04] Native PSRAM execution OK\n");
+
+        esp_rom_printf(
+            "[USER-05] ECALL from U-mode captured\n");
+
+        esp_rom_printf(
+            "  mcause : 0x%08x\n", frame->mcause);
+
+        esp_rom_printf(
+            "  mepc   : 0x%08x\n", frame->mepc);
+
+        esp_rom_printf(
+            "  mstatus: 0x%08x\n", frame->mstatus);
+
+        esp_rom_printf(
+            "  user sp: 0x%08x\n", frame->x[2]);
+
+        esp_rom_printf(
+            "  trap sp: 0x%08x\n",
+            (uint32_t)(uintptr_t)frame);
+
+        esp_rom_printf(
+            "[USER-06] Arithmetic result: %u\n",
+            user_result);
+
+        /* Return 43 to user mode */
+
+        frame->x[10] = 43;
+        frame->mepc += 4;
+
+        return true;
+
+    case P4_USER_SYS_EXIT:
+
+        if (user_ecall_count != 1)
+            return false;
+
+        if (frame->mepc != user_exit_pc)
+            return false;
+
+        user_exit_status = frame->x[10];
+        user_ecall_count++;
+
+        user_active = false;
+
+        /*
+         * Prepare controlled return to M-mode.
+         */
+
+        frame->mstatus &= ~(
+            P4_USER_MPP_MASK |
+            P4_USER_MPIE |
+            P4_USER_MIE |
+            P4_USER_MPRV
+        );
+
+        frame->mstatus |= P4_USER_MPP_M;
+
+        /* Update CLIC previous privilege */
+
+        frame->mcause &= ~0x38000000U;
+        frame->mcause |= 0x30000000U;
+
+        frame->mepc =
+            (uint32_t)(uintptr_t)
+                p4_user_machine_resume;
+
+        frame->x[2] = p4_user_machine_sp;
+
+        frame->x[4] = p4_trap_kernel_tp;
+
+        frame->x[10] = user_exit_status;
+
+        return true;
+
+    default:
+        return false;
+    }
+}
+
+bool IRAM_ATTR p4_user_test(
+    uintptr_t code_base,
+    uintptr_t data_base,
+    size_t region_size)
+{
+    uintptr_t payload_start =
+        (uintptr_t)p4_user_payload_start;
+
+    uintptr_t payload_end =
+        (uintptr_t)p4_user_payload_end;
+
+    size_t payload_size =
+        payload_end - payload_start;
+
+    size_t sync_size =
+        (payload_size + P4_USER_CACHE_LINE - 1U)
+        & ~(P4_USER_CACHE_LINE - 1U);
+
+    if (region_size < 4096U ||
+        payload_size == 0 ||
+        sync_size > region_size)
+        return false;
+
+    if ((READ_CSR(mstatus) & P4_USER_MIE) != 0)
+        return false;
+
+    if (READ_CSR(mscratch) != 0)
+        return false;
+
+    user_code_base = code_base;
+
+    user_stack_top =
+        (data_base + region_size) & ~(uintptr_t)15U;
+
+    user_test_pc =
+        code_base +
+        ((uintptr_t)p4_user_ecall_test -
+         payload_start);
+
+    user_exit_pc =
+        code_base +
+        ((uintptr_t)p4_user_ecall_exit -
+         payload_start);
+
+    volatile uint8_t *destination =
+        (volatile uint8_t *)code_base;
+
+    for (size_t i = 0; i < sync_size; i++)
+        destination[i] = 0;
+
+    for (size_t i = 0; i < payload_size; i++)
+        destination[i] = p4_user_payload_start[i];
+
+    if (!p4_user_cache_sync(code_base, sync_size))
+        return false;
+
+    esp_rom_printf(
+        "\n[USER] Starting native U-mode test\n");
+
+    esp_rom_printf(
+        "[USER-01] Payload: %u bytes at 0x%08x\n",
+        (unsigned int)payload_size,
+        (uint32_t)user_code_base);
+
+    esp_rom_printf(
+        "[USER-02] User stack top: 0x%08x\n",
+        (uint32_t)user_stack_top);
+
+    esp_rom_printf(
+        "[USER] Test ECALL PC: 0x%08x\n",
+        (uint32_t)user_test_pc);
+
+    esp_rom_printf(
+        "[USER] Exit ECALL PC: 0x%08x\n",
+        (uint32_t)user_exit_pc);
+
+    user_ecall_count = 0;
+    user_result = 0;
+    user_exit_status = UINT32_MAX;
+
+    user_active = true;
+
+    int result = p4_user_enter(
+        user_code_base,
+        user_stack_top
+    );
+
+    if (user_active ||
+        user_ecall_count != 2 ||
+        user_result != 42 ||
+        user_exit_status != 0 ||
+        result != 0)
+        return false;
+
+    if (READ_CSR(mscratch) != 0)
+        return false;
+
+    esp_rom_printf(
+        "[USER-07] Controlled return to M-mode OK\n");
+
+    esp_rom_printf(
+        "[USER] Total syscalls: %u\n",
+        user_ecall_count);
+
+    esp_rom_printf(
+        "[USER] Exit status: %u\n",
+        user_exit_status);
+
+    esp_rom_printf(
+        "[USER] SUCCESS\n");
+
+    return true;
+}
+

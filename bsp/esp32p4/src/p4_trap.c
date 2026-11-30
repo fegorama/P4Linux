@@ -1,6 +1,7 @@
 
 #include "p4_trap.h"
 #include "p4_clic.h"
+#include "p4_user.h"
 
 #include "esp_attr.h"
 #include "esp_rom_sys.h"
@@ -140,13 +141,20 @@ void IRAM_ATTR p4_trap_handler(p4_trap_frame_t *frame)
             p4_trap_fatal();
 
         return;
-}
+    }
 
     trap_count++;
     
     cause = frame->mcause & P4_MCAUSE_REASON_MASK;
 
     switch (cause) {
+
+    case P4_EXC_ECALL_U:
+ 
+        if (!p4_user_handle_ecall(frame))
+            p4_trap_fatal();
+
+        return;
 
     case P4_EXC_ECALL_M:
 

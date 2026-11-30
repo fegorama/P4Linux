@@ -11,6 +11,8 @@ idf_component_register(
         "${P4_BSP_DIR}/src/p4_clic_vectors.S"
 	"${P4_BSP_DIR}/src/p4_systimer.c"
         "${P4_BSP_DIR}/src/p4_pmp.c"
+	"${P4_BSP_DIR}/src/p4_user.c"
+        "${P4_BSP_DIR}/src/p4_user_entry.S"
 
     INCLUDE_DIRS
         "."

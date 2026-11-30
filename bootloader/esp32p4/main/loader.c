@@ -26,6 +26,7 @@
 #include "p4_clic.h"
 #include "p4_systimer.h"
 #include "p4_pmp.h"
+#include "p4_user.h"
 
 #define LOADER_VERSION "0.6.0"
 
@@ -507,7 +508,16 @@ void IRAM_ATTR start_cpu0(void)
     p4_pmp_test();
     loader_user_memory_init();
 
+    if (!p4_user_test(
+            (uintptr_t)user_code,
+            (uintptr_t)user_data,
+            sizeof(user_code))) {
+
+        loader_fail("Native U-mode test failed");
+    }
+
     esp_rom_printf("\n[TEST] SUCCESS\n");
+
     esp_rom_printf(
         "[LOADER] FreeRTOS scheduler not started\n"
     );

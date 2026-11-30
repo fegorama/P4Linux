@@ -1,0 +1,230 @@
+#include "p4_user.h"
+
+    .section .iram1.p4_user_entry,"ax",@progbits
+
+    .option push
+    .option norvc
+    .option norelax
+
+    .balign 4
+
+    .global p4_user_enter
+    .type p4_user_enter, @function
+
+/*
+ * a0 = user entry point
+ * a1 = user stack top
+ */
+
+p4_user_enter:
+
+    csrci mstatus, 8
+
+    /* Preserve machine ABI context */
+
+    addi sp, sp, -64
+
+    sw ra,   0(sp)
+    sw gp,   4(sp)
+    sw tp,   8(sp)
+    sw s0,  12(sp)
+    sw s1,  16(sp)
+    sw s2,  20(sp)
+    sw s3,  24(sp)
+    sw s4,  28(sp)
+    sw s5,  32(sp)
+    sw s6,  36(sp)
+    sw s7,  40(sp)
+    sw s8,  44(sp)
+    sw s9,  48(sp)
+    sw s10, 52(sp)
+    sw s11, 56(sp)
+
+    csrr t0, mstatus
+    sw t0, 60(sp)
+
+    /* Save trusted machine stack */
+
+    la t0, p4_user_machine_sp
+    sw sp, 0(t0)
+
+    csrw mscratch, sp
+
+    /* Set user entry point */
+
+    csrw mepc, a0
+
+    /*
+     * CLIC: clear previous privilege and
+     * previous interrupt-enable fields.
+     */
+
+    csrr t0, mcause
+    li t1, 0x38000000
+    not t1, t1
+    and t0, t0, t1
+    csrw mcause, t0
+
+    /* Select U-mode */
+
+    csrr t0, mstatus
+
+    li t1, (P4_USER_MPP_MASK | P4_USER_MPIE | P4_USER_MIE | P4_USER_MPRV)
+
+    not t1, t1
+    and t0, t0, t1
+
+    csrw mstatus, t0
+
+    /* Switch to user stack */
+
+    mv sp, a1
+
+    /* Initialize user registers */
+
+    li ra, 0
+    li gp, 0
+    li tp, 0
+
+    li t0, 0
+    li t1, 0
+    li t2, 0
+
+    li s0, 0
+    li s1, 0
+
+    li a0, 0
+    li a1, 0
+    li a2, 0
+    li a3, 0
+    li a4, 0
+    li a5, 0
+    li a6, 0
+    li a7, 0
+
+    li s2, 0
+    li s3, 0
+    li s4, 0
+    li s5, 0
+    li s6, 0
+    li s7, 0
+    li s8, 0
+    li s9, 0
+    li s10, 0
+    li s11, 0
+
+    li t3, 0
+    li t4, 0
+    li t5, 0
+    li t6, 0
+
+    mret
+
+    .size p4_user_enter, .-p4_user_enter
+
+    .global p4_user_machine_resume
+    .type p4_user_machine_resume, @function
+
+p4_user_machine_resume:
+
+    /* Recover machine ABI context */
+
+    lw ra,   0(sp)
+    lw gp,   4(sp)
+    lw tp,   8(sp)
+    lw s0,  12(sp)
+    lw s1,  16(sp)
+    lw s2,  20(sp)
+    lw s3,  24(sp)
+    lw s4,  28(sp)
+    lw s5,  32(sp)
+    lw s6,  36(sp)
+    lw s7,  40(sp)
+    lw s8,  44(sp)
+    lw s9,  48(sp)
+    lw s10, 52(sp)
+    lw s11, 56(sp)
+
+    lw t0, 60(sp)
+
+    addi sp, sp, 64
+
+    csrw mscratch, zero
+
+    csrw mstatus, t0
+
+    ret
+
+    .size p4_user_machine_resume, .-p4_user_machine_resume
+
+/*
+ * Relocatable user payload.
+ * No external references.
+ */
+
+    .balign 4
+
+    .global p4_user_payload_start
+    .global p4_user_payload_end
+    .global p4_user_ecall_test
+    .global p4_user_ecall_exit
+
+p4_user_payload_start:
+
+    li a0, 20
+    li a1, 22
+
+    add a0, a0, a1
+
+    /* Exercise user stack */
+
+    addi sp, sp, -16
+
+    sw a0, 0(sp)
+
+    li a0, 0
+
+    lw a0, 0(sp)
+
+    addi sp, sp, 16
+
+    /* First syscall */
+
+    li a7, P4_USER_SYS_TEST
+
+p4_user_ecall_test:
+
+    ecall
+
+    /* Verify syscall return value */
+
+    li t0, 43
+
+    bne a0, t0, .Luser_failure
+
+    li a0, 0
+
+    j .Luser_exit
+
+.Luser_failure:
+
+    li a0, 1
+
+.Luser_exit:
+
+    li a7, P4_USER_SYS_EXIT
+
+p4_user_ecall_exit:
+
+    ecall
+
+    /* Exit syscall must never return here */
+
+.Luser_halt:
+
+    j .Luser_halt
+
+p4_user_payload_end:
+
+    .option pop
+
