@@ -11,15 +11,69 @@
 
 p4_trap_entry:
 
-    /* Allocate trap frame */
+p4_trap_entry:
+
+    /*
+     * Stack exchange:
+     *
+     * M-mode: mscratch = 0
+     * U-mode: mscratch = kernel stack
+     */
+
+    csrrw sp, mscratch, sp
+
+    bnez sp, .Ltrap_from_user
+
+    /*
+     * Trap from M-mode.
+     * Recover the original machine stack.
+     */
+
+    csrrw sp, mscratch, sp
+
     addi sp, sp, -P4_TRAP_FRAME_SIZE
 
+    sw t0, 20(sp)
+
+    addi t0, sp, P4_TRAP_FRAME_SIZE
+    sw t0, 8(sp)
+
+    j .Ltrap_save_context
+
+.Ltrap_from_user:
+
+    /*
+     * Trap from U-mode.
+     *
+     * sp       = trusted machine stack
+     * mscratch = original user stack
+     */
+
+    addi sp, sp, -P4_TRAP_FRAME_SIZE
+
+    sw t0, 20(sp)
+
+    csrr t0, mscratch
+    sw t0, 8(sp)
+
+    /*
+     * Any subsequent trap must be treated
+     * as originating from machine mode.
+     */
+
+    csrw mscratch, zero
+
+.Ltrap_save_context:
+
     /* Save integer registers */
+
     sw zero,   0(sp)
     sw ra,     4(sp)
     sw gp,    12(sp)
     sw tp,    16(sp)
-    sw t0,    20(sp)
+
+    /* t0 and original sp already saved */
+
     sw t1,    24(sp)
     sw t2,    28(sp)
     sw s0,    32(sp)
@@ -47,11 +101,8 @@ p4_trap_entry:
     sw t5,   120(sp)
     sw t6,   124(sp)
 
-    /* Save original stack pointer */
-    addi t0, sp, P4_TRAP_FRAME_SIZE
-    sw t0, 8(sp)
-
     /* Save machine CSRs */
+
     csrr t0, mepc
     sw t0, 128(sp)
 
@@ -64,11 +115,69 @@ p4_trap_entry:
     csrr t0, mtval
     sw t0, 140(sp)
 
-    /* Call native C trap handler */
+    /*
+     * Restore the trusted machine global pointer.
+     * Disable relaxation to prevent gp-relative
+     * address generation.
+     */
+
+    .option push
+    .option norelax
+    la gp, __global_pointer$
+    .option pop
+
+    /*
+     * Recover the trusted machine thread pointer
+     * when the interrupted context was U-mode.
+     */
+
+    lw t0, 132(sp)
+    li t1, 0x1800
+    and t0, t0, t1
+
+    bnez t0, .Ltrap_call_handler
+
+    .option push
+    .option norelax
+    la t0, p4_trap_kernel_tp
+    .option pop
+
+    lw tp, 0(t0)
+
+.Ltrap_call_handler:
+
     mv a0, sp
     call p4_trap_handler
 
+    /*
+     * Prepare mscratch according to the
+     * destination privilege level.
+     */
+
+    lw t0, 132(sp)
+    li t1, 0x1800
+    and t0, t0, t1
+
+    bnez t0, .Ltrap_return_machine
+
+    /*
+     * Returning to U-mode:
+     * preserve the trusted machine stack.
+     */
+
+    addi t0, sp, P4_TRAP_FRAME_SIZE
+    csrw mscratch, t0
+
+    j .Ltrap_restore_csrs
+
+.Ltrap_return_machine:
+
+    csrw mscratch, zero
+
+.Ltrap_restore_csrs:
+
     /* Restore CLIC context */
+
     lw t0, 136(sp)
     csrw mcause, t0
 
@@ -79,6 +188,7 @@ p4_trap_entry:
     csrw mepc, t0
 
     /* Restore integer registers */
+
     lw ra,     4(sp)
     lw gp,    12(sp)
     lw tp,    16(sp)
@@ -110,10 +220,10 @@ p4_trap_entry:
     lw t5,   120(sp)
     lw t6,   124(sp)
 
-    /* Restore original stack pointer */
+    /* Restore destination stack */
+
     lw sp, 8(sp)
 
-    /* Return from exception */
     mret
 
     .size p4_trap_entry, .-p4_trap_entry

@@ -31,6 +31,13 @@ static volatile uint32_t last_mepc;
 static volatile uint32_t last_mtval;
 static volatile uint32_t last_mstatus;
 
+/*
+ * Trusted machine thread pointer.
+ * Single-core implementation.
+ */
+
+uint32_t p4_trap_kernel_tp;
+
 static IRAM_ATTR __attribute__((noreturn))
 void p4_trap_fatal(void)
 {
@@ -53,7 +60,37 @@ void IRAM_ATTR p4_trap_init(void)
     uint32_t base;
     uint32_t mtvec;
 
-    __asm__ volatile ("csrci mstatus, 8" ::: "memory");
+    /* Disable machine-mode interrupts */
+    __asm__ volatile (
+        "csrci mstatus, 8"
+        ::: "memory"
+    );
+
+    /* Initialize machine-mode stack convention */
+    __asm__ volatile (
+        "csrw mscratch, zero"
+        ::: "memory"
+    );
+
+    /* Preserve the trusted machine thread pointer */
+    __asm__ volatile (
+        "mv %0, tp"
+        : "=r"(p4_trap_kernel_tp)
+        :
+        : "memory"
+    );
+
+    esp_rom_printf(
+        "[TRAP] Machine TP: 0x%08x\n",
+        p4_trap_kernel_tp
+    );
+
+    if (READ_CSR(mscratch) != 0U) {
+        esp_rom_printf("[TRAP] MSCRATCH initialization failed\n");
+        p4_trap_fatal();
+    }
+
+    esp_rom_printf("[TRAP-08] MSCRATCH initialized\n");
 
     base = (uint32_t)(uintptr_t)p4_trap_entry;
 
@@ -199,6 +236,25 @@ void IRAM_ATTR p4_trap_test(void)
 
     esp_rom_printf("[TRAP-06] MRET recovery OK\n");
     esp_rom_printf("[TRAP-07] Execution resumed normally\n");
+    if (READ_CSR(mscratch) != 0U) {
+        esp_rom_printf("[TRAP-09] Invalid MSCRATCH state\n");
+        p4_trap_fatal();
+    }
+
+    uint32_t current_tp;
+
+    __asm__ volatile (
+        "mv %0, tp"
+        : "=r"(current_tp)
+    );
+
+    if (current_tp != p4_trap_kernel_tp) {
+        esp_rom_printf("[TRAP-10] TP corruption\n");
+        p4_trap_fatal();
+    }
+
+    esp_rom_printf("[TRAP-09] Machine stack convention OK\n");
+    esp_rom_printf("[TRAP-10] Machine TP preservation OK\n");
 
     esp_rom_printf("[TRAP] Total exceptions: %u\n", trap_count);
     esp_rom_printf("[TRAP] SUCCESS\n");
