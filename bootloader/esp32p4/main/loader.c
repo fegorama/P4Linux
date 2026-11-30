@@ -21,11 +21,13 @@
 #include "hal/cache_hal.h"
 #include "hal/wdt_hal.h"
 #include "soc/soc.h"
+
 #include "p4_trap.h"
 #include "p4_clic.h"
 #include "p4_systimer.h"
+#include "p4_pmp.h"
 
-#define LOADER_VERSION "0.5.0"
+#define LOADER_VERSION "0.6.0"
 
 #define PSRAM_LOW       SOC_EXTRAM_LOW
 #define PSRAM_HIGH      SOC_EXTRAM_HIGH
@@ -56,6 +58,17 @@
 EXT_RAM_BSS_ATTR
 static volatile uint32_t psram_test_area[TEST_WORDS]
     __attribute__((aligned(128)));
+
+/*
+ * Reserved experimental user address space.
+ */
+EXT_RAM_BSS_ATTR
+static uint8_t user_code[P4_PMP_USER_REGION_SIZE]
+    __attribute__((aligned(P4_PMP_USER_REGION_SIZE)));
+
+EXT_RAM_BSS_ATTR
+static uint8_t user_data[P4_PMP_USER_REGION_SIZE]
+    __attribute__((aligned(P4_PMP_USER_REGION_SIZE)));
 
 typedef int (*rv32_test_fn_t)(int, int);
 
@@ -399,6 +412,52 @@ static void IRAM_ATTR loader_pmp_dump(void)
 #undef DUMP_PMP
 }
 
+static void IRAM_ATTR loader_user_memory_init(void)
+{
+    uintptr_t code = (uintptr_t)user_code;
+    uintptr_t data = (uintptr_t)user_data;
+
+    esp_rom_printf("\n[USER] Reserved PSRAM regions\n");
+
+    esp_rom_printf(
+        "[USER] Code: 0x%08x - 0x%08x\n",
+        (uint32_t)code,
+        (uint32_t)(code + sizeof(user_code) - 1U)
+    );
+
+    esp_rom_printf(
+        "[USER] Data: 0x%08x - 0x%08x\n",
+        (uint32_t)data,
+        (uint32_t)(data + sizeof(user_data) - 1U)
+    );
+
+    if (!esp_psram_check_ptr_addr(
+            (const void *)code) ||
+        !esp_psram_check_ptr_addr(
+            (const void *)(code + sizeof(user_code) - 1U)) ||
+        !esp_psram_check_ptr_addr(
+            (const void *)data) ||
+        !esp_psram_check_ptr_addr(
+            (const void *)(data + sizeof(user_data) - 1U))) {
+
+        loader_fail("User regions outside PSRAM");
+    }
+
+    if ((code & (P4_PMP_USER_REGION_SIZE - 1U)) ||
+        (data & (P4_PMP_USER_REGION_SIZE - 1U))) {
+
+        loader_fail("User region alignment failed");
+    }
+
+    if (!p4_pmp_configure_user(code, data))
+        loader_fail("PMP configuration failed");
+
+    p4_pmp_dump();
+
+    esp_rom_printf("[PMP-04] CSR verification OK\n");
+    esp_rom_printf("[PMP] CONFIGURATION SUCCESS\n");
+}
+
 void start_cpu0(void)
     __attribute__((noreturn));
 
@@ -444,6 +503,9 @@ void IRAM_ATTR start_cpu0(void)
     p4_systimer_irq_test();
     
     p4_systimer_oneshot_test();
+
+    p4_pmp_test();
+    loader_user_memory_init();
 
     esp_rom_printf("\n[TEST] SUCCESS\n");
     esp_rom_printf(
