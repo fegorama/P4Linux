@@ -135,13 +135,23 @@ void IRAM_ATTR p4_trap_handler(p4_trap_frame_t *frame)
     last_mtval   = frame->mtval;
     last_mstatus = frame->mstatus;
 
-    if (frame->mcause & P4_MCAUSE_INTERRUPT) {
+if (frame->mcause & P4_MCAUSE_INTERRUPT) {
 
-        if (!p4_clic_dispatch(frame->mcause))
+    if (!p4_clic_dispatch(frame->mcause))
+        p4_trap_fatal();
+
+    /*
+     * Interrupt originated in U-mode.
+     */
+
+    if ((frame->mstatus & P4_USER_MPP_MASK) == 0) {
+
+        if (!p4_user_handle_irq(frame))
             p4_trap_fatal();
-
-        return;
     }
+
+    return;
+}
 
     trap_count++;
     

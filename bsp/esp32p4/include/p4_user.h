@@ -1,8 +1,9 @@
 #ifndef P4_USER_H
 #define P4_USER_H
 
-#define P4_USER_SYS_TEST  0x5030
-#define P4_USER_SYS_EXIT  0x5031
+#define P4_USER_SYS_TEST      0x5030
+#define P4_USER_SYS_EXIT      0x5031
+#define P4_USER_SYS_ARM_TIMER 0x5032
 
 #define P4_USER_MPP_MASK  0x00001800
 #define P4_USER_MPP_M     0x00001800
@@ -35,6 +36,12 @@ extern const uint8_t p4_user_store_resume[];
 extern const uint8_t p4_user_exec_resume[];
 
 extern uint32_t p4_user_machine_sp;
+
+extern const uint8_t p4_user_ecall_timer[];
+extern const uint8_t p4_user_irq_wait_start[];
+extern const uint8_t p4_user_irq_wait_end[];
+
+bool p4_user_handle_irq(p4_trap_frame_t *frame);
 
 int p4_user_enter(
     uintptr_t entry,

@@ -1,4 +1,7 @@
 #include "p4_user.h"
+#include "p4_systimer.h"
+#include "p4_clic.h"
+#include "p4_mmio.h"
 
 #include "esp_attr.h"
 #include "esp_rom_sys.h"
@@ -41,6 +44,20 @@ static uintptr_t user_store_resume_pc;
 static uintptr_t user_exec_resume_pc;
 
 static volatile uint32_t user_fault_count;
+
+static volatile uint32_t user_irq_count;
+static volatile uint32_t user_irq_mcause;
+static volatile uint32_t user_irq_mepc;
+static volatile uint32_t user_irq_mstatus;
+static volatile uint32_t user_irq_level;
+
+static volatile bool user_timer_armed;
+
+static uintptr_t user_timer_pc;
+static uintptr_t user_irq_wait_start_pc;
+static uintptr_t user_irq_wait_end_pc;
+
+static uint32_t user_previous_mil;
 
 static bool IRAM_ATTR p4_user_cache_sync(
     uintptr_t address,
@@ -189,6 +206,90 @@ bool IRAM_ATTR p4_user_handle_fault(
     }
 }
 
+bool IRAM_ATTR p4_user_handle_irq(
+    p4_trap_frame_t *frame)
+{
+    if (!user_active || !user_timer_armed)
+        return false;
+
+    if (!(frame->mcause & P4_MCAUSE_INTERRUPT))
+        return false;
+
+    if ((frame->mcause & P4_MCAUSE_REASON_MASK) !=
+        P4_SYSTIMER_TARGET0_IRQ)
+        return false;
+
+    /* Interrupted privilege must be U-mode */
+
+    if ((frame->mstatus & P4_USER_MPP_MASK) != 0)
+        return false;
+
+    if (user_ecall_count != 2 ||
+        user_fault_count != 3 ||
+        user_irq_count != 0)
+        return false;
+
+    /* Validate interrupted instruction address */
+
+    if (frame->mepc < user_irq_wait_start_pc ||
+        frame->mepc >= user_irq_wait_end_pc)
+        return false;
+
+    /* Validate trusted stack switching */
+
+    if (frame->x[2] != user_stack_top)
+        return false;
+
+    if ((uintptr_t)frame !=
+        p4_user_machine_sp - P4_TRAP_FRAME_SIZE)
+        return false;
+
+    if (READ_CSR(mscratch) != 0)
+        return false;
+
+    /* Validate interrupted register context */
+
+    if (frame->x[8]  != 0x11223344U ||
+        frame->x[9]  != 0x55667788U ||
+        frame->x[18] != 0x12345678U ||
+        frame->x[19] != 0x87654321U ||
+        frame->x[6]  != 0x13572468U ||
+        frame->x[7]  != 0x24681357U ||
+        frame->x[12] != 0xAABBCCDDU ||
+        frame->x[13] != 0x55AA55AAU)
+        return false;
+
+    if (frame->x[16] != 0)
+        return false;
+
+    user_irq_mcause = frame->mcause;
+    user_irq_mepc = frame->mepc;
+    user_irq_mstatus = frame->mstatus;
+    user_irq_level = p4_clic_get_level();
+
+    if (user_irq_level !=
+        P4_CLIC_ENCODE_LEVEL(
+            P4_SYSTIMER_IRQ_PRIORITY))
+        return false;
+
+    user_irq_count++;
+    user_timer_armed = false;
+
+    /*
+     * Notify user mode through a6.
+     * Preserve every other register.
+     */
+
+    frame->x[16] = 1;
+
+    /*
+     * Do not modify MEPC.
+     * MRET resumes the interrupted instruction.
+     */
+
+    return true;
+}
+
 bool IRAM_ATTR p4_user_handle_ecall(
     p4_trap_frame_t *frame)
 {
@@ -266,14 +367,53 @@ bool IRAM_ATTR p4_user_handle_ecall(
 
         return true;
 
+	case P4_USER_SYS_ARM_TIMER:
+
+    if (user_ecall_count != 1 ||
+        user_fault_count != 3 ||
+        user_irq_count != 0 ||
+        user_timer_armed)
+        return false;
+
+    if (frame->mepc != user_timer_pc)
+        return false;
+
+    user_previous_mil = p4_clic_get_level();
+
+    user_ecall_count++;
+
+    frame->x[10] = 0;
+    frame->mepc += 4;
+
+    user_timer_armed = true;
+
+    /* 10 ms at 16 MHz */
+
+    if (p4_systimer_set_next_event(160000ULL) !=
+        P4_SYSTIMER_EVENT_OK) {
+
+        user_timer_armed = false;
+        return false;
+    }
+
+    return true;
+
     case P4_USER_SYS_EXIT:
 
-        if (user_ecall_count != 1)
-            return false;
+    if (user_ecall_count != 1 &&
+        user_ecall_count != 2)
+        return false;
 
-        if (frame->x[10] == 0 &&
-            user_fault_count != 3)
-            return false;
+    if (frame->x[10] == 0 &&
+        (user_ecall_count != 2 ||
+         user_fault_count != 3 ||
+         user_irq_count != 1 ||
+         user_timer_armed))
+        return false;
+
+    p4_systimer_cancel_event();
+
+    user_timer_armed = false;
 
         if (frame->mepc != user_exit_pc)
             return false;
@@ -410,6 +550,21 @@ if (code_base != 0x48010000U ||
         ((uintptr_t)p4_user_ecall_exit -
          payload_start);
 
+    user_timer_pc =
+        code_base +
+        ((uintptr_t)p4_user_ecall_timer -
+         payload_start);
+
+    user_irq_wait_start_pc =
+        code_base +
+        ((uintptr_t)p4_user_irq_wait_start -
+        payload_start);
+
+    user_irq_wait_end_pc =
+        code_base +
+        ((uintptr_t)p4_user_irq_wait_end -
+         payload_start);
+
     volatile uint8_t *destination =
         (volatile uint8_t *)code_base;
 
@@ -461,6 +616,14 @@ if (code_base != 0x48010000U ||
     user_result = 0;
     user_exit_status = UINT32_MAX;
     user_fault_count = 0;
+    user_irq_count = 0;
+    user_irq_mcause = 0;
+    user_irq_mepc = 0;
+    user_irq_mstatus = 0;
+    user_irq_level = 0;
+
+    user_timer_armed = false;
+    user_previous_mil = 0;
 
     user_active = true;
 
@@ -470,8 +633,10 @@ if (code_base != 0x48010000U ||
     );
 
     if (user_active ||
-        user_ecall_count != 2 ||
-	user_fault_count != 3 ||
+       user_timer_armed ||
+        user_ecall_count != 3 ||
+        user_fault_count != 3 ||
+        user_irq_count != 1 ||
         user_result != 42 ||
         user_exit_status != 0 ||
         result != 0)
@@ -479,6 +644,47 @@ if (code_base != 0x48010000U ||
 
     if (READ_CSR(mscratch) != 0)
         return false;
+
+    if (p4_clic_get_level() != user_previous_mil)
+        return false;
+
+    if (p4_clic_is_pending(P4_SYSTIMER_TARGET0_IRQ))
+        return false;
+
+    if (p4_mmio_read32(P4_SYSTIMER_INT_RAW) &
+        P4_SYSTIMER_ALARM0)
+        return false;
+
+    esp_rom_printf(
+    "[USER-11] Asynchronous U-mode IRQ captured\n");
+
+esp_rom_printf(
+    "  mcause : 0x%08x\n", user_irq_mcause);
+
+esp_rom_printf(
+    "  mepc   : 0x%08x\n", user_irq_mepc);
+
+esp_rom_printf(
+    "  mstatus: 0x%08x\n", user_irq_mstatus);
+
+esp_rom_printf(
+    "  IRQ    : %u\n", P4_SYSTIMER_TARGET0_IRQ);
+
+esp_rom_printf(
+    "  MIL    : 0x%02x\n", user_irq_level);
+
+esp_rom_printf(
+    "[USER-12] Integer register preservation OK\n");
+
+esp_rom_printf(
+    "[USER-12] Interrupt level restoration OK\n");
+
+esp_rom_printf(
+    "[USER-12] Timer acknowledgement OK\n");
+
+esp_rom_printf(
+    "[USER] Asynchronous interrupts: %u\n",
+    user_irq_count);
 
     esp_rom_printf(
         "[USER] PMP faults handled: %u\n",

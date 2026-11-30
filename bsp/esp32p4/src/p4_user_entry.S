@@ -178,6 +178,10 @@ p4_user_machine_resume:
 
     .global p4_user_exec_resume
 
+    .global p4_user_ecall_timer
+    .global p4_user_irq_wait_start
+    .global p4_user_irq_wait_end
+
 p4_user_payload_start:
 
     /*
@@ -268,6 +272,80 @@ p4_user_store_resume:
     j .Luser_failure
 
 p4_user_exec_resume:
+
+    /*
+     * USER-11:
+     * Asynchronous timer interrupt.
+     */
+
+    li s0, 0x11223344
+    li s1, 0x55667788
+    li s2, 0x12345678
+    li s3, 0x87654321
+
+    li t1, 0x13572468
+    li t2, 0x24681357
+
+    li a2, 0xAABBCCDD
+    li a3, 0x55AA55AA
+
+    /* Interrupt notification register */
+
+    li a6, 0
+
+    /* Bounded wait */
+
+    li t0, 100000000
+
+    li a7, P4_USER_SYS_ARM_TIMER
+
+p4_user_ecall_timer:
+
+    ecall
+
+p4_user_irq_wait_start:
+
+    bnez a6, p4_user_irq_wait_end
+
+    addi t0, t0, -1
+
+    bnez t0, p4_user_irq_wait_start
+
+    j .Luser_failure
+
+p4_user_irq_wait_end:
+
+    /*
+     * USER-12:
+     * Verify preserved integer registers.
+     */
+
+    li t3, 1
+    bne a6, t3, .Luser_failure
+
+    li t3, 0x11223344
+    bne s0, t3, .Luser_failure
+
+    li t3, 0x55667788
+    bne s1, t3, .Luser_failure
+
+    li t3, 0x12345678
+    bne s2, t3, .Luser_failure
+
+    li t3, 0x87654321
+    bne s3, t3, .Luser_failure
+
+    li t3, 0x13572468
+    bne t1, t3, .Luser_failure
+
+    li t3, 0x24681357
+    bne t2, t3, .Luser_failure
+
+    li t3, 0xAABBCCDD
+    bne a2, t3, .Luser_failure
+
+    li t3, 0x55AA55AA
+    bne a3, t3, .Luser_failure
 
     li a0, 0
 
