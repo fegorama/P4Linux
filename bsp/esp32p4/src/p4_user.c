@@ -353,7 +353,7 @@ bool IRAM_ATTR p4_user_test(
  */
 
 if (code_base != 0x48010000U ||
-    data_base != 0x48000000U || 
+    data_base != 0x48000000U ||
     region_size != 0x10000U)
         return false;
 
@@ -431,7 +431,7 @@ if (code_base != 0x48010000U ||
         (volatile uint32_t *)data_base;
 
     *data_instruction = 0x00008067U;
- 
+
     if (!p4_user_cache_sync(
             data_base,
             P4_USER_CACHE_LINE))
