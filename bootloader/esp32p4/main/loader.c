@@ -29,8 +29,10 @@
 #include "p4_user.h"
 #include "p4_flash.h"
 #include "p4_image.h"
+#include "p4_linux.h"
+#include "p4_handoff.h"
 
-#define LOADER_VERSION "0.9.0"
+#define LOADER_VERSION "0.11.0"
 
 #ifndef P4_LINUX_BOOT
 #define P4_LINUX_BOOT 0
@@ -494,13 +496,26 @@ void IRAM_ATTR start_cpu0(void)
     if (!p4_image_load_all())
         loader_fail("Linux image loading failed");
 
+    if (!p4_linux_validate())
+        loader_fail("Native Linux image validation failed");
+
     esp_rom_printf(
         "[LOADER] Linux images ready in PSRAM\n"
     );
 
+    if (!p4_handoff_prepare())
+        loader_fail("Linux handoff preparation failed");
+
+    if (!p4_handoff_validate())
+        loader_fail("Linux handoff validation failed");
+
+    esp_rom_printf(
+        "[LOADER] Kernel handoff prepared\n"
+    );
+
     esp_rom_printf(
         "[LOADER] Kernel handoff not enabled\n"
-    );
+);
 
 #else
 

@@ -15,6 +15,9 @@ idf_component_register(
         "${P4_BSP_DIR}/src/p4_user_entry.S"
 	"${P4_BSP_DIR}/src/p4_flash.c"
 	"${P4_BSP_DIR}/src/p4_image.c"
+	"${P4_BSP_DIR}/src/p4_linux.c"
+	"${P4_BSP_DIR}/src/p4_handoff.c"
+	"${P4_BSP_DIR}/src/p4_handoff_entry.S"
 
     INCLUDE_DIRS
         "."
