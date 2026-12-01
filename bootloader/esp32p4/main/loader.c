@@ -28,8 +28,9 @@
 #include "p4_pmp.h"
 #include "p4_user.h"
 #include "p4_flash.h"
+#include "p4_image.h"
 
-#define LOADER_VERSION "0.7.0"
+#define LOADER_VERSION "0.8.0"
 
 #define PSRAM_LOW       SOC_EXTRAM_LOW
 #define PSRAM_HIGH      SOC_EXTRAM_HIGH
@@ -480,6 +481,10 @@ void IRAM_ATTR start_cpu0(void)
 
     if (!p4_flash_test()) {
         loader_fail("Flash validation failed");
+    }
+
+    if (!p4_image_test()) {
+        loader_fail("P4IMG validation failed");
     }
 
     if (!loader_psram_detect()) {
