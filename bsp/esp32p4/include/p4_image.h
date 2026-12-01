@@ -67,5 +67,12 @@ bool p4_image_validate(
 
 bool p4_image_test(void);
 
+bool p4_image_load(
+    const p4_image_partition_t *partition,
+    p4_image_header_t *header
+);
+
+bool p4_image_load_all(void);
+
 #endif
 

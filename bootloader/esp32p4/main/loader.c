@@ -30,7 +30,14 @@
 #include "p4_flash.h"
 #include "p4_image.h"
 
-#define LOADER_VERSION "0.8.0"
+#define LOADER_VERSION "0.9.0"
+
+#ifndef P4_LINUX_BOOT
+#define P4_LINUX_BOOT 0
+#endif
+
+#define P4_PSRAM_BASE 0x48000000U
+#define P4_PSRAM_SIZE 0x02000000U
 
 #define PSRAM_LOW       SOC_EXTRAM_LOW
 #define PSRAM_HIGH      SOC_EXTRAM_HIGH
@@ -58,6 +65,8 @@
  * Reserved PSRAM memory.
  * No heap allocation required.
  */
+#if !P4_LINUX_BOOT
+
 EXT_RAM_BSS_ATTR
 static volatile uint32_t psram_test_area[TEST_WORDS]
     __attribute__((aligned(128)));
@@ -72,6 +81,8 @@ static uint8_t user_code[P4_PMP_USER_REGION_SIZE]
 EXT_RAM_BSS_ATTR
 static uint8_t user_data[P4_PMP_USER_REGION_SIZE]
     __attribute__((aligned(P4_PMP_USER_REGION_SIZE)));
+
+#endif
 
 typedef int (*rv32_test_fn_t)(int, int);
 
@@ -177,67 +188,51 @@ static bool IRAM_ATTR loader_psram_detect(void)
 
 static bool IRAM_ATTR loader_psram_mapping(void)
 {
-    uintptr_t first = 0;
-    uintptr_t last = 0;
-    uint32_t mapped_pages = 0;
+    if (esp_psram_get_size() != P4_PSRAM_SIZE)
+        return false;
 
-    for (uintptr_t addr = PSRAM_LOW;
-         addr < PSRAM_HIGH;
-         addr += SCAN_STEP) {
+    for (uintptr_t offset = 0;
+         offset < P4_PSRAM_SIZE;
+         offset += SCAN_STEP) {
 
-        if (esp_psram_check_ptr_addr(
-                (const void *)addr)) {
+        uintptr_t address = P4_PSRAM_BASE + offset;
 
-            if (first == 0) {
-                first = addr;
-            }
+        if (!esp_psram_check_ptr_addr(
+                (const void *)address)) {
 
-            last = addr;
-            mapped_pages++;
+            esp_rom_printf(
+                "[PSRAM] Unmapped page: 0x%08x\n",
+                (uint32_t)address
+            );
+
+            return false;
         }
     }
 
-    if (mapped_pages == 0) {
+    if (!esp_psram_check_ptr_addr(
+            (const void *)(P4_PSRAM_BASE +
+                           P4_PSRAM_SIZE - 1U)))
         return false;
-    }
 
     esp_rom_printf(
-        "[PSRAM-02] First page : 0x%08x\n",
-        (uint32_t)first
+        "[PSRAM-02] Base: 0x%08x\n",
+        P4_PSRAM_BASE
     );
 
     esp_rom_printf(
-        "[PSRAM-02] Last page  : 0x%08x\n",
-        (uint32_t)last
+        "[PSRAM-02] End:  0x%08x\n",
+        P4_PSRAM_BASE + P4_PSRAM_SIZE - 1U
     );
 
     esp_rom_printf(
-        "[PSRAM-02] Sampled mapped bytes: %u\n",
-        mapped_pages * SCAN_STEP
+        "[PSRAM-02] All %u pages mapped\n",
+        P4_PSRAM_SIZE / SCAN_STEP
     );
-
-    uintptr_t start = (uintptr_t)psram_test_area;
-    uintptr_t end = start + TEST_SIZE - 1U;
-
-    esp_rom_printf(
-        "[PSRAM-02] Test area  : 0x%08x\n",
-        (uint32_t)start
-    );
-
-    if (!esp_psram_check_ptr_addr((const void *)start) ||
-        !esp_psram_check_ptr_addr((const void *)end)) {
-        return false;
-    }
-
-    if ((start % CACHE_LINE_SIZE) != 0) {
-        return false;
-    }
-
-    esp_rom_printf("[PSRAM-02] Address mapping OK\n");
 
     return true;
 }
 
+#if !P4_LINUX_BOOT
 static bool IRAM_ATTR loader_cache_sync(
     uintptr_t address,
     size_t size)
@@ -266,7 +261,9 @@ static bool IRAM_ATTR loader_cache_sync(
 
     return true;
 }
+#endif
 
+#if !P4_LINUX_BOOT
 static bool IRAM_ATTR loader_psram_rw_test(void)
 {
     static const uint32_t patterns[] = {
@@ -460,13 +457,14 @@ static void IRAM_ATTR loader_user_memory_init(void)
     esp_rom_printf("[PMP-04] CSR verification OK\n");
     esp_rom_printf("[PMP] CONFIGURATION SUCCESS\n");
 }
+#endif
 
 void start_cpu0(void)
     __attribute__((noreturn));
 
 void IRAM_ATTR start_cpu0(void)
 {
-    __asm__ volatile (
+    __asm__ volatile(
         "csrci mstatus, 8"
         ::: "memory"
     );
@@ -475,35 +473,51 @@ void IRAM_ATTR start_cpu0(void)
     loader_banner();
     loader_cpu_info();
 
-    if (!p4_flash_init()) {
+    if (!p4_flash_init())
         loader_fail("Flash initialization failed");
-    }
 
-    if (!p4_flash_test()) {
+    if (!p4_flash_test())
         loader_fail("Flash validation failed");
-    }
 
-    if (!p4_image_test()) {
-        loader_fail("P4IMG validation failed");
-    }
-
-    if (!loader_psram_detect()) {
+    if (!loader_psram_detect())
         loader_fail("PSRAM not initialized");
-    }
 
-    if (!loader_psram_mapping()) {
+    if (!loader_psram_mapping())
         loader_fail("Invalid PSRAM mapping");
-    }
 
-    if (!loader_psram_rw_test()) {
+#if P4_LINUX_BOOT
+
+    esp_rom_printf(
+        "\n[LOADER] Mode: LINUX\n"
+    );
+
+    if (!p4_image_load_all())
+        loader_fail("Linux image loading failed");
+
+    esp_rom_printf(
+        "[LOADER] Linux images ready in PSRAM\n"
+    );
+
+    esp_rom_printf(
+        "[LOADER] Kernel handoff not enabled\n"
+    );
+
+#else
+
+    esp_rom_printf(
+        "\n[LOADER] Mode: DIAGNOSTIC\n"
+    );
+
+    if (!p4_image_test())
+        loader_fail("P4IMG validation failed");
+
+    if (!loader_psram_rw_test())
         loader_fail("PSRAM read/write test failed");
-    }
 
     loader_pmp_dump();
 
-    if (!loader_psram_exec_test()) {
+    if (!loader_psram_exec_test())
         loader_fail("PSRAM execution test failed");
-    }
 
     p4_trap_init();
     p4_trap_test();
@@ -516,7 +530,7 @@ void IRAM_ATTR start_cpu0(void)
 
     p4_systimer_irq_init();
     p4_systimer_irq_test();
-    
+
     p4_systimer_oneshot_test();
 
     p4_pmp_test();
@@ -525,10 +539,10 @@ void IRAM_ATTR start_cpu0(void)
     if (!p4_user_test(
             (uintptr_t)user_code,
             (uintptr_t)user_data,
-            sizeof(user_code))) {
-
+            sizeof(user_code)))
         loader_fail("Native U-mode test failed");
-    }
+
+#endif
 
     esp_rom_printf("\n[TEST] SUCCESS\n");
 

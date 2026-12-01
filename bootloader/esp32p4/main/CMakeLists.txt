@@ -30,3 +30,15 @@ idf_component_register(
 	esp_hw_support
 )
 
+option(P4_LINUX_BOOT "Enable native Linux boot mode" OFF)
+
+if(P4_LINUX_BOOT)
+    target_compile_definitions(
+        ${COMPONENT_LIB} PRIVATE P4_LINUX_BOOT=1
+    )
+else()
+    target_compile_definitions(
+        ${COMPONENT_LIB} PRIVATE P4_LINUX_BOOT=0
+    )
+endif()
+
