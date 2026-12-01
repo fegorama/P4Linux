@@ -15,6 +15,7 @@ idf_component_register(
         "${P4_BSP_DIR}/src/p4_user_entry.S"
 	"${P4_BSP_DIR}/src/p4_flash.c"
 	"${P4_BSP_DIR}/src/p4_image.c"
+	"${P4_BSP_DIR}/src/p4_linux.c"
 
     INCLUDE_DIRS
         "."
