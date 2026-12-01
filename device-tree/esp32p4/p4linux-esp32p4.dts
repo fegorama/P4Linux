@@ -1,0 +1,90 @@
+/dts-v1/;
+
+/ {
+    compatible = "p4linux,esp32p4",
+                 "espressif,esp32p4";
+
+    model = "P4Linux ESP32-P4";
+
+    #address-cells = <1>;
+    #size-cells = <1>;
+
+    aliases {
+        serial0 = &uart0;
+    };
+
+    chosen {
+        stdout-path = "serial0:115200n8";
+
+        bootargs = "earlycon=esp32p4uart,mmio,0x500ca000 keep_bootcon loglevel=8 ignore_loglevel";
+    };
+
+    memory@48000000 {
+        device_type = "memory";
+        reg = <0x48000000 0x02000000>;
+    };
+
+    cpus {
+        #address-cells = <1>;
+        #size-cells = <0>;
+
+        timebase-frequency = <16000000>;
+
+        cpu0: cpu@0 {
+            device_type = "cpu";
+            compatible = "riscv";
+            reg = <0>;
+
+            riscv,isa = "rv32imac";
+            riscv,isa-base = "rv32i";
+
+            riscv,isa-extensions =
+                "i", "m", "a", "c",
+                "zicsr", "zifencei";
+
+            status = "okay";
+
+            clic: interrupt-controller {
+                compatible = "espressif,esp32p4-clic";
+                interrupt-controller;
+                #interrupt-cells = <1>;
+                #address-cells = <0>;
+            };
+        };
+    };
+
+    soc {
+        compatible = "simple-bus";
+
+        #address-cells = <1>;
+        #size-cells = <1>;
+
+        ranges;
+
+        uart0: serial@500ca000 {
+            compatible = "esp,esp32p4-uart";
+            reg = <0x500ca000 0x1000>;
+            current-speed = <115200>;
+            status = "okay";
+        };
+
+        interrupt-matrix@500d6000 {
+            compatible = "espressif,esp32p4-intmatrix";
+            reg = <0x500d6000 0x800>;
+            status = "disabled";
+        };
+
+        timer@500e2000 {
+            compatible = "espressif,esp32p4-systimer";
+            reg = <0x500e2000 0x1000>;
+
+            interrupt-parent = <&clic>;
+            interrupts = <27>;
+
+            clock-frequency = <16000000>;
+
+            status = "disabled";
+        };
+    };
+};
+
