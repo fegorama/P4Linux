@@ -13,6 +13,7 @@ idf_component_register(
         "${P4_BSP_DIR}/src/p4_pmp.c"
 	"${P4_BSP_DIR}/src/p4_user.c"
         "${P4_BSP_DIR}/src/p4_user_entry.S"
+	"${P4_BSP_DIR}/src/p4_flash.c"
 
     INCLUDE_DIRS
         "."
@@ -24,5 +25,7 @@ idf_component_register(
         esp_psram
         hal
         soc
+	spi_flash
+	esp_hw_support
 )
 

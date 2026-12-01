@@ -27,8 +27,9 @@
 #include "p4_systimer.h"
 #include "p4_pmp.h"
 #include "p4_user.h"
+#include "p4_flash.h"
 
-#define LOADER_VERSION "0.6.0"
+#define LOADER_VERSION "0.7.0"
 
 #define PSRAM_LOW       SOC_EXTRAM_LOW
 #define PSRAM_HIGH      SOC_EXTRAM_HIGH
@@ -472,6 +473,14 @@ void IRAM_ATTR start_cpu0(void)
     loader_disable_watchdog();
     loader_banner();
     loader_cpu_info();
+
+    if (!p4_flash_init()) {
+        loader_fail("Flash initialization failed");
+    }
+
+    if (!p4_flash_test()) {
+        loader_fail("Flash validation failed");
+    }
 
     if (!loader_psram_detect()) {
         loader_fail("PSRAM not initialized");
