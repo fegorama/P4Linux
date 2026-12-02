@@ -45,3 +45,26 @@ else()
     )
 endif()
 
+option(P4_LINUX_ENTER
+    "Transfer execution to native Linux kernel"
+    OFF
+)
+
+if(P4_LINUX_ENTER AND NOT P4_LINUX_BOOT)
+    message(FATAL_ERROR
+        "P4_LINUX_ENTER requires P4_LINUX_BOOT"
+    )
+endif()
+
+if(P4_LINUX_ENTER)
+    target_compile_definitions(
+        ${COMPONENT_LIB}
+        PRIVATE P4_LINUX_ENTER=1
+    )
+else()
+    target_compile_definitions(
+        ${COMPONENT_LIB}
+        PRIVATE P4_LINUX_ENTER=0
+    )
+endif()
+

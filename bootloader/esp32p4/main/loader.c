@@ -32,10 +32,14 @@
 #include "p4_linux.h"
 #include "p4_handoff.h"
 
-#define LOADER_VERSION "0.11.0"
+#define LOADER_VERSION "0.12.0"
 
 #ifndef P4_LINUX_BOOT
 #define P4_LINUX_BOOT 0
+#endif
+
+#ifndef P4_LINUX_ENTER
+#define P4_LINUX_ENTER 0
 #endif
 
 #define P4_PSRAM_BASE 0x48000000U
@@ -513,9 +517,49 @@ void IRAM_ATTR start_cpu0(void)
         "[LOADER] Kernel handoff prepared\n"
     );
 
+#if P4_LINUX_ENTER
+
+    esp_rom_printf(
+        "\n[BOOT] Entering native Linux kernel\n"
+    );
+
+    esp_rom_printf(
+        "[BOOT] Hart ID : %u\n",
+        P4_HANDOFF_HART_ID
+    );
+
+    esp_rom_printf(
+        "[BOOT] DTB     : 0x%08x\n",
+        P4_HANDOFF_DTB_ADDR
+    );
+
+    esp_rom_printf(
+        "[BOOT] Entry   : 0x%08x\n",
+        P4_HANDOFF_KERNEL_ADDR
+    );
+
+    esp_rom_printf(
+        "[BOOT] Transferring control to Linux...\n"
+    );
+
+    /*
+     * Allow the final UART messages to drain.
+     */
+    esp_rom_delay_us(20000);
+
+    p4_handoff_enter(
+        P4_HANDOFF_HART_ID,
+        P4_HANDOFF_DTB_ADDR,
+        P4_HANDOFF_KERNEL_ADDR
+    );
+
+#else
+
     esp_rom_printf(
         "[LOADER] Kernel handoff not enabled\n"
-);
+    );
+
+#endif
 
 #else
 
