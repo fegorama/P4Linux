@@ -1,0 +1,310 @@
+diff --git a/drivers/irqchip/Kconfig b/drivers/irqchip/Kconfig
+index d053a551b..e93261940 100644
+--- a/drivers/irqchip/Kconfig
++++ b/drivers/irqchip/Kconfig
+@@ -621,6 +621,17 @@ config ESP32P4_CLIC
+ 
+ 	  Supports RV32 machine-mode NOMMU operation.
+ 
++config ESP32P4_CLIC_SELFTEST
++	bool "ESP32-P4 CLIC early interrupt self-test"
++	depends on ESP32P4_CLIC
++	default n
++	help
++	  Perform an early hardware interrupt delivery test using
++	  an ESP32-P4 software interrupt source.
++
++	  This option is intended for platform bring-up and
++	  debugging only.
++
+ config RISCV_INTC
+ 	bool
+ 	depends on RISCV
+diff --git a/drivers/irqchip/irq-esp32p4-clic.c b/drivers/irqchip/irq-esp32p4-clic.c
+index 9f58d07ea..872cdc24d 100644
+--- a/drivers/irqchip/irq-esp32p4-clic.c
++++ b/drivers/irqchip/irq-esp32p4-clic.c
+@@ -19,7 +19,10 @@
+ #include <linux/of.h>
+ #include <linux/of_address.h>
+ #include <linux/bits.h>
++#include <asm/irq_regs.h>
++#include <linux/compiler.h>
+ 
++#include <asm/processor.h>
+ #include <asm/csr.h>
+ #include <asm/irq.h>
+ #include <asm/ptrace.h>
+@@ -310,3 +313,246 @@ IRQCHIP_DECLARE(esp32p4_clic,
+                 esp32p4_clic_init);
+ 
+ 
++#ifdef CONFIG_ESP32P4_CLIC_SELFTEST
++
++#define P4_TEST_HWIRQ           26
++#define P4_TEST_SOURCE          79
++
++#define P4_TEST_MATRIX_BASE     0x500d6000UL
++#define P4_TEST_MATRIX_SIZE     0x800
++
++#define P4_TEST_SWINT_ADDR      0x500e5010UL
++#define P4_TEST_ROUTE_MASK      0x3f
++
++#define P4_TEST_TIMEOUT         1000000U
++
++struct esp32p4_clic_test_context {
++	void __iomem *swint;
++	unsigned int count;
++	unsigned long cause;
++	unsigned long raw_cause;
++	unsigned long mil;
++	unsigned int pending;
++};
++
++static struct esp32p4_clic_test_context clic_test;
++
++void __init esp32p4_clic_selftest(void);
++
++static irqreturn_t esp32p4_clic_test_handler(int irq,
++					   void *dev_id)
++{
++	struct esp32p4_clic_test_context *ctx = dev_id;
++	struct pt_regs *regs = get_irq_regs();
++
++	/* Deassert the level interrupt at its source. */
++
++	writel(0, ctx->swint);
++	esp32p4_clic_fence();
++
++	/* Force completion of the peripheral write. */
++
++	readl(ctx->swint);
++
++	ctx->pending = readb(clic_base +
++			     P4_CLIC_IP(P4_TEST_HWIRQ));
++
++	if (regs) {
++		ctx->cause = regs->cause;
++		ctx->raw_cause = regs->clic_mcause;
++	}
++
++	ctx->mil = (csr_read(CSR_CLIC_MINTSTATUS) >> 24)
++		   & 0xff;
++
++	WRITE_ONCE(ctx->count, ctx->count + 1);
++
++	return IRQ_HANDLED;
++}
++
++void __init esp32p4_clic_selftest(void)
++{
++	void __iomem *matrix;
++	void __iomem *route;
++	unsigned int virq;
++	unsigned int i;
++	unsigned long mil_before;
++	unsigned long mil_after;
++	u32 old_route;
++	u32 new_route;
++	u32 source_state;
++	u8 pending;
++	int ret;
++
++	pr_info("[SELFTEST] Starting hardware IRQ test\n");
++
++	if (!clic_base || !clic_domain) {
++		pr_err("[SELFTEST] CLIC unavailable\n");
++		return;
++	}
++
++	if (irqs_disabled()) {
++		pr_err("[SELFTEST] Global interrupts disabled\n");
++		return;
++	}
++
++	matrix = ioremap(P4_TEST_MATRIX_BASE,
++			 P4_TEST_MATRIX_SIZE);
++
++	if (!matrix) {
++		pr_err("[SELFTEST] Matrix mapping failed\n");
++		return;
++	}
++
++	clic_test.swint = ioremap(P4_TEST_SWINT_ADDR, 4);
++
++	if (!clic_test.swint) {
++		pr_err("[SELFTEST] SWINT mapping failed\n");
++		goto out_matrix;
++	}
++
++	route = matrix + P4_TEST_SOURCE * sizeof(u32);
++
++	old_route = readl(route);
++
++	/* Ensure that the software source is inactive. */
++
++	writel(0, clic_test.swint);
++	esp32p4_clic_fence();
++	readl(clic_test.swint);
++
++	WRITE_ONCE(clic_test.count, 0);
++
++	clic_test.cause = 0;
++	clic_test.raw_cause = 0;
++	clic_test.mil = 0;
++	clic_test.pending = 0;
++
++	/* Create a Linux IRQ mapping. */
++
++	virq = irq_create_mapping(clic_domain,
++				  P4_TEST_HWIRQ);
++
++	if (!virq) {
++		pr_err("[SELFTEST] IRQ mapping failed\n");
++		goto out_swint;
++	}
++
++	pr_info("[SELFTEST-01] HWIRQ=%u VIRQ=%u\n",
++		P4_TEST_HWIRQ, virq);
++
++	/* Route software interrupt source to CLIC IRQ 26. */
++
++	new_route = (old_route & ~P4_TEST_ROUTE_MASK) |
++		    P4_TEST_HWIRQ;
++
++	writel(new_route, route);
++	esp32p4_clic_fence();
++
++	if ((readl(route) & P4_TEST_ROUTE_MASK) !=
++	    P4_TEST_HWIRQ) {
++		pr_err("[SELFTEST] Matrix routing failed\n");
++		goto out_route;
++	}
++
++	pr_info("[SELFTEST-02] Source %u routed to IRQ %u\n",
++		P4_TEST_SOURCE, P4_TEST_HWIRQ);
++
++	ret = request_irq(virq,
++			  esp32p4_clic_test_handler,
++			  IRQF_TRIGGER_HIGH | IRQF_NO_THREAD,
++			  "esp32p4-clic-selftest",
++			  &clic_test);
++
++	if (ret) {
++		pr_err("[SELFTEST] request_irq failed: %d\n",
++		       ret);
++		goto out_route;
++	}
++
++	pr_info("[SELFTEST-03] Linux IRQ handler registered\n");
++
++	pr_info("[SELFTEST] IE=0x%02x ATTR=0x%02x CTL=0x%02x\n",
++		readb(clic_base + P4_CLIC_IE(P4_TEST_HWIRQ)),
++		readb(clic_base + P4_CLIC_ATTR(P4_TEST_HWIRQ)),
++		readb(clic_base + P4_CLIC_CTL(P4_TEST_HWIRQ)));
++
++	mil_before = (csr_read(CSR_CLIC_MINTSTATUS) >> 24)
++		     & 0xff;
++
++	pr_info("[SELFTEST-04] Triggering software IRQ\n");
++
++	writel(1, clic_test.swint);
++	esp32p4_clic_fence();
++
++	for (i = 0; i < P4_TEST_TIMEOUT; i++) {
++		if (READ_ONCE(clic_test.count))
++			break;
++
++		cpu_relax();
++	}
++
++	/* Stop the source even if the interrupt timed out. */
++
++	writel(0, clic_test.swint);
++	esp32p4_clic_fence();
++
++	source_state = readl(clic_test.swint);
++
++	disable_irq(virq);
++
++	mil_after = (csr_read(CSR_CLIC_MINTSTATUS) >> 24)
++		    & 0xff;
++
++	pending = readb(clic_base +
++			P4_CLIC_IP(P4_TEST_HWIRQ));
++
++	pr_info("[SELFTEST-05] Interrupt count: %u\n",
++		READ_ONCE(clic_test.count));
++
++	pr_info("[SELFTEST-06] Normalized cause: 0x%08lx\n",
++		clic_test.cause);
++
++	pr_info("[SELFTEST-06] Raw cause: 0x%08lx\n",
++		clic_test.raw_cause);
++
++	pr_info("[SELFTEST-07] MIL before=0x%02lx ISR=0x%02lx after=0x%02lx\n",
++		mil_before, clic_test.mil, mil_after);
++
++	pr_info("[SELFTEST-08] Source=0x%08x Pending=0x%02x\n",
++		source_state, pending);
++
++	if (READ_ONCE(clic_test.count) == 1 &&
++	    clic_test.cause == (0x80000000UL | P4_TEST_HWIRQ) &&
++	    (clic_test.raw_cause & 0x80000fffUL) ==
++		    (0x80000000UL | P4_TEST_HWIRQ) &&
++	    clic_test.mil == P4_CLIC_LEVEL(P4_CLIC_PRIORITY) &&
++	    mil_before == mil_after &&
++	    !(source_state & 1) &&
++	    !(pending & 1)) {
++		pr_info("[SELFTEST] HARDWARE IRQ DELIVERY SUCCESS\n");
++	} else {
++		pr_err("[SELFTEST] HARDWARE IRQ DELIVERY FAILED\n");
++	}
++
++	free_irq(virq, &clic_test);
++
++out_route:
++	writel(old_route, route);
++	esp32p4_clic_fence();
++	readl(route);
++
++	irq_dispose_mapping(virq);
++
++out_swint:
++	iounmap(clic_test.swint);
++	clic_test.swint = NULL;
++
++out_matrix:
++	iounmap(matrix);
++
++	pr_info("[SELFTEST] Test resources released\n");
++}
++
++#endif /* CONFIG_ESP32P4_CLIC_SELFTEST */
++
+diff --git a/init/main.c b/init/main.c
+index 07a311681..cc01ffbcd 100644
+--- a/init/main.c
++++ b/init/main.c
+@@ -906,6 +906,10 @@ static void __init early_numa_node_init(void)
+ #endif
+ }
+ 
++#ifdef CONFIG_ESP32P4_CLIC_SELFTEST
++extern void __init esp32p4_clic_selftest(void);
++#endif
++
+ asmlinkage __visible __init __no_sanitize_address __noreturn __no_stack_protector
+ void start_kernel(void)
+ {
+@@ -1038,6 +1042,10 @@ void start_kernel(void)
+ 	early_boot_irqs_disabled = false;
+ 	local_irq_enable();
+ 
++	#ifdef CONFIG_ESP32P4_CLIC_SELFTEST
++		esp32p4_clic_selftest();
++	#endif
++
+ 	kmem_cache_init_late();
+ 
+ 	/*

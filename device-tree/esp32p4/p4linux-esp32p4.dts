@@ -43,13 +43,6 @@
                 "zicsr", "zifencei";
 
             status = "okay";
-
-            clic: interrupt-controller {
-                compatible = "espressif,esp32p4-clic";
-                interrupt-controller;
-                #interrupt-cells = <1>;
-                #address-cells = <0>;
-            };
         };
     };
 
@@ -60,6 +53,19 @@
         #size-cells = <1>;
 
         ranges;
+
+	clic: interrupt-controller@20800000 {
+            compatible = "espressif,esp32p4-clic";
+
+            reg = <0x20800000 0x2000>;
+
+            interrupt-controller;
+
+            #interrupt-cells = <1>;
+            #address-cells = <0>;
+
+            status = "okay";
+        };
 
         uart0: serial@500ca000 {
             compatible = "esp,esp32p4-uart";
