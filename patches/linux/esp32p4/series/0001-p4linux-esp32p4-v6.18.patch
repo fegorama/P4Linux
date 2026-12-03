@@ -89,6 +89,31 @@ index 000000000..13126d24d
 +CONFIG_FRAME_WARN=2048
 +# CONFIG_FTRACE is not set
 +# CONFIG_RUNTIME_TESTING_MENU is not set
+diff --git a/arch/riscv/include/asm/cacheflush.h b/arch/riscv/include/asm/cacheflush.h
+index 0092513c3..87097e643 100644
+--- a/arch/riscv/include/asm/cacheflush.h
++++ b/arch/riscv/include/asm/cacheflush.h
+@@ -78,9 +78,18 @@ void flush_icache_mm(struct mm_struct *mm, bool local);
+  * so instead we just flush the whole thing.
+  */
+ #define flush_icache_range flush_icache_range
+-static inline void flush_icache_range(unsigned long start, unsigned long end)
++#ifdef CONFIG_ARCH_ESP32P4
++#include <asm/esp32p4_cache.h>
++#endif
++
++static inline void flush_icache_range(unsigned long start,
++                                      unsigned long end)
+ {
+-	flush_icache_all();
++#ifdef CONFIG_ARCH_ESP32P4
++    esp32p4_flush_icache_range(start, end);
++#else
++    flush_icache_all();
++#endif
+ }
+ 
+ extern unsigned int riscv_cbom_block_size;
 diff --git a/arch/riscv/include/asm/csr.h b/arch/riscv/include/asm/csr.h
 index 4a37a9839..d9d5dd29b 100644
 --- a/arch/riscv/include/asm/csr.h
@@ -119,6 +144,22 @@ index 4a37a9839..d9d5dd29b 100644
 +#endif
 +
  #endif /* _ASM_RISCV_CSR_H */
+diff --git a/arch/riscv/include/asm/esp32p4_cache.h b/arch/riscv/include/asm/esp32p4_cache.h
+new file mode 100644
+index 000000000..05a6a0b6f
+--- /dev/null
++++ b/arch/riscv/include/asm/esp32p4_cache.h
+@@ -0,0 +1,10 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef _ASM_RISCV_ESP32P4_CACHE_H
++#define _ASM_RISCV_ESP32P4_CACHE_H
++
++#define ESP32P4_CACHE_LINE_SIZE 64UL
++
++void esp32p4_flush_icache_range(unsigned long start,
++                              unsigned long end);
++
++#endif
 diff --git a/arch/riscv/include/asm/esp32p4_intmatrix.h b/arch/riscv/include/asm/esp32p4_intmatrix.h
 new file mode 100644
 index 000000000..5f54d31fb
@@ -225,10 +266,10 @@ index a06697846..cefe985a9 100644
  {
  	return get_cycles();
 diff --git a/arch/riscv/kernel/Makefile b/arch/riscv/kernel/Makefile
-index f60fce69b..07ccd1a87 100644
+index f60fce69b..df51b0961 100644
 --- a/arch/riscv/kernel/Makefile
 +++ b/arch/riscv/kernel/Makefile
-@@ -125,3 +125,8 @@ obj-$(CONFIG_ACPI)		+= acpi.o
+@@ -125,3 +125,14 @@ obj-$(CONFIG_ACPI)		+= acpi.o
  obj-$(CONFIG_ACPI_NUMA)	+= acpi_numa.o
  
  obj-$(CONFIG_GENERIC_CPU_VULNERABILITIES) += bugs.o
@@ -237,6 +278,12 @@ index f60fce69b..07ccd1a87 100644
 +obj-$(CONFIG_ARCH_ESP32P4) += esp32p4_timer.o
 +
 +obj-$(CONFIG_ARCH_ESP32P4) += esp32p4_intmatrix.o
++
++# ESP32-P4 native physical memory protection
++obj-$(CONFIG_ARCH_ESP32P4) += esp32p4_pmp.o
++
++# ESP32-P4 native cache maintenance
++obj-$(CONFIG_ARCH_ESP32P4) += esp32p4_cache.o
 diff --git a/arch/riscv/kernel/asm-offsets.c b/arch/riscv/kernel/asm-offsets.c
 index 7d42d3b8a..c4a7c1e42 100644
 --- a/arch/riscv/kernel/asm-offsets.c
@@ -316,6 +363,137 @@ index 9b9dec689..69bb2ac59 100644
  	csrw CSR_STATUS, a0
  	csrw CSR_EPC, a2
  
+diff --git a/arch/riscv/kernel/esp32p4_cache.c b/arch/riscv/kernel/esp32p4_cache.c
+new file mode 100644
+index 000000000..96ea4e0de
+--- /dev/null
++++ b/arch/riscv/kernel/esp32p4_cache.c
+@@ -0,0 +1,125 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * P4Linux - ESP32-P4 native instruction cache synchronization.
++ *
++ * Synchronize dynamically generated instructions in PSRAM
++ * using the ESP32-P4 ROM cache maintenance routines.
++ */
++
++#define pr_fmt(fmt) "esp32p4-cache: " fmt
++
++#include <linux/kernel.h>
++#include <linux/types.h>
++#include <linux/panic.h>
++#include <linux/export.h>
++
++#include <asm/irqflags.h>
++#include <asm/esp32p4_cache.h>
++
++#define P4_PSRAM_START          0x48000000UL
++#define P4_PSRAM_END            0x4a000000UL
++
++#define P4_ROM_CACHE_INVALIDATE 0x4fc003e4UL
++#define P4_ROM_CACHE_WRITEBACK  0x4fc003f4UL
++
++#define P4_CACHE_L1_ICACHE0     0x01U
++#define P4_CACHE_L1_ICACHE1     0x02U
++#define P4_CACHE_L1_DCACHE      0x10U
++#define P4_CACHE_L2             0x20U
++
++#define P4_CACHE_L1_ICACHE_MASK \
++    (P4_CACHE_L1_ICACHE0 | P4_CACHE_L1_ICACHE1)
++
++typedef int (*p4_rom_cache_op_t)(u32 map,
++                                u32 addr,
++                                u32 size);
++
++static inline void p4_cache_fence(void)
++{
++    asm volatile("fence rw, rw" ::: "memory");
++}
++
++static inline void p4_instruction_fence(void)
++{
++    asm volatile("fence.i" ::: "memory");
++}
++
++void esp32p4_flush_icache_range(unsigned long start,
++                              unsigned long end)
++{
++    p4_rom_cache_op_t writeback =
++        (p4_rom_cache_op_t)P4_ROM_CACHE_WRITEBACK;
++
++    p4_rom_cache_op_t invalidate =
++        (p4_rom_cache_op_t)P4_ROM_CACHE_INVALIDATE;
++
++    unsigned long flags;
++    unsigned long addr;
++    unsigned long size;
++    unsigned int stage = 0;
++    int ret = 0;
++
++    if (end <= start)
++        return;
++
++    /*
++     * Preserve standard RISC-V behavior for addresses
++     * outside the currently supported PSRAM region.
++     */
++    if (start < P4_PSRAM_START || end > P4_PSRAM_END) {
++        p4_instruction_fence();
++        return;
++    }
++
++    addr = start & ~(ESP32P4_CACHE_LINE_SIZE - 1);
++
++    end = ALIGN(end, ESP32P4_CACHE_LINE_SIZE);
++
++    size = end - addr;
++
++    flags = arch_local_irq_save();
++
++    p4_cache_fence();
++
++    stage = 1;
++    ret = writeback(P4_CACHE_L1_DCACHE, addr, size);
++    if (ret)
++        goto failed;
++
++    stage = 2;
++    ret = writeback(P4_CACHE_L2, addr, size);
++    if (ret)
++        goto failed;
++
++    p4_cache_fence();
++
++    stage = 3;
++    ret = invalidate(P4_CACHE_L1_ICACHE_MASK, addr, size);
++    if (ret)
++        goto failed;
++
++    stage = 4;
++    ret = invalidate(P4_CACHE_L1_DCACHE, addr, size);
++    if (ret)
++        goto failed;
++
++    stage = 5;
++    ret = invalidate(P4_CACHE_L2, addr, size);
++    if (ret)
++        goto failed;
++
++    p4_cache_fence();
++    p4_instruction_fence();
++
++    arch_local_irq_restore(flags);
++    return;
++
++failed:
++    p4_cache_fence();
++    p4_instruction_fence();
++
++    panic("ESP32-P4 cache sync failed: stage=%u ret=%d addr=%08lx size=%lu",
++          stage, ret, addr, size);
++}
++
++EXPORT_SYMBOL_GPL(esp32p4_flush_icache_range);
 diff --git a/arch/riscv/kernel/esp32p4_intmatrix.c b/arch/riscv/kernel/esp32p4_intmatrix.c
 new file mode 100644
 index 000000000..1d41a2994
@@ -440,6 +618,153 @@ index 000000000..1d41a2994
 +
 +    return 0;
 +}
+diff --git a/arch/riscv/kernel/esp32p4_pmp.c b/arch/riscv/kernel/esp32p4_pmp.c
+new file mode 100644
+index 000000000..4960ea7ce
+--- /dev/null
++++ b/arch/riscv/kernel/esp32p4_pmp.c
+@@ -0,0 +1,141 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * P4Linux - ESP32-P4 Physical Memory Protection
++ *
++ * Initial NOMMU userspace support.
++ *
++ * WARNING:
++ * This bootstrap configuration grants U-mode RWX access
++ * to the entire PSRAM. It does not provide kernel or
++ * process memory isolation.
++ */
++
++#define pr_fmt(fmt) "esp32p4-pmp: " fmt
++
++#include <linux/init.h>
++#include <linux/kernel.h>
++#include <linux/panic.h>
++#include <linux/types.h>
++
++#include <asm/csr.h>
++#include <asm/irqflags.h>
++#include <asm/soc.h>
++
++#define P4_PSRAM_BASE       0x48000000UL
++#define P4_PSRAM_SIZE       0x02000000UL
++
++#define P4_PMPADDR9         0x3b9
++#define P4_PMPCFG2          0x3a2
++
++#define P4_PMP9_SHIFT       8U
++#define P4_PMP10_SHIFT      16U
++#define P4_PMP_ENTRY_MASK   0xffUL
++
++#define P4_PMP9_MASK        \
++    (P4_PMP_ENTRY_MASK << P4_PMP9_SHIFT)
++
++#define P4_PMP9_PERMISSIONS \
++    (PMP_A_NAPOT | PMP_R | PMP_W | PMP_X)
++
++#define P4_PSRAM_NAPOT      \
++    ((P4_PSRAM_BASE >> 2) | ((P4_PSRAM_SIZE >> 3) - 1))
++
++static void __init esp32p4_pmp_init(const void *fdt)
++{
++    unsigned long flags;
++    unsigned long old_cfg;
++    unsigned long old_addr;
++    unsigned long new_cfg;
++    unsigned long entry9;
++    unsigned long entry10;
++
++    flags = arch_local_irq_save();
++
++    old_cfg = csr_read(P4_PMPCFG2);
++    old_addr = csr_read(P4_PMPADDR9);
++
++    entry9 = (old_cfg >> P4_PMP9_SHIFT) &
++             P4_PMP_ENTRY_MASK;
++
++    entry10 = (old_cfg >> P4_PMP10_SHIFT) &
++              P4_PMP_ENTRY_MASK;
++
++    pr_info("Initializing native NOMMU PMP\n");
++
++    pr_info("Original PMPCFG2:  0x%08lx\n",
++            old_cfg);
++
++    pr_info("Original PMPADDR9: 0x%08lx\n",
++            old_addr);
++
++    /*
++     * Entry 9 must be unused and unlocked.
++     */
++    if (entry9 != 0)
++        panic("ESP32-P4 PMP entry 9 unavailable");
++
++    /*
++     * A locked TOR entry also locks the preceding
++     * PMP address register.
++     */
++    if ((entry10 & (PMP_L | PMP_A)) ==
++        (PMP_L | PMP_A_TOR))
++        panic("ESP32-P4 PMPADDR9 locked by entry 10");
++
++    /*
++     * Preserve every other entry in PMPCFG2.
++     */
++    new_cfg = old_cfg & ~P4_PMP9_MASK;
++
++    new_cfg |= P4_PMP9_PERMISSIONS <<
++               P4_PMP9_SHIFT;
++
++    csr_write(P4_PMPADDR9, P4_PSRAM_NAPOT);
++    csr_write(P4_PMPCFG2, new_cfg);
++
++    asm volatile("fence rw, rw" ::: "memory");
++    asm volatile("fence.i" ::: "memory");
++
++    /*
++     * Verify the hardware accepted the configuration.
++     */
++    if (csr_read(P4_PMPADDR9) != P4_PSRAM_NAPOT ||
++        csr_read(P4_PMPCFG2) != new_cfg) {
++
++        csr_write(P4_PMPCFG2, old_cfg);
++        csr_write(P4_PMPADDR9, old_addr);
++
++        asm volatile("fence rw, rw" ::: "memory");
++        asm volatile("fence.i" ::: "memory");
++
++        if (csr_read(P4_PMPCFG2) != old_cfg ||
++            csr_read(P4_PMPADDR9) != old_addr)
++            panic("ESP32-P4 PMP rollback failed");
++
++        panic("ESP32-P4 PMP configuration failed");
++    }
++
++    pr_info("PSRAM base: 0x%08lx\n",
++            P4_PSRAM_BASE);
++
++    pr_info("PSRAM size: %lu MiB\n",
++            P4_PSRAM_SIZE >> 20);
++
++    pr_info("PMPADDR9: 0x%08lx\n",
++            csr_read(P4_PMPADDR9));
++
++    pr_info("PMPCFG2:  0x%08lx\n",
++            csr_read(P4_PMPCFG2));
++
++    pr_warn("Bootstrap RWX mapping: no memory isolation\n");
++
++    pr_info("Native NOMMU PMP initialized successfully\n");
++
++    arch_local_irq_restore(flags);
++}
++
++SOC_EARLY_INIT_DECLARE(
++    esp32p4_pmp,
++    "espressif,esp32p4",
++    esp32p4_pmp_init
++);
 diff --git a/arch/riscv/kernel/esp32p4_timer.c b/arch/riscv/kernel/esp32p4_timer.c
 new file mode 100644
 index 000000000..fea1f7a12
