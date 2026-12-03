@@ -16,7 +16,7 @@
     chosen {
         stdout-path = "serial0:115200n8";
 
-        bootargs = "earlycon=esp32p4uart,mmio,0x500ca000 keep_bootcon loglevel=8 ignore_loglevel";
+        bootargs = "earlycon=esp32p4uart,mmio,0x500ca000 console=ttyP0,115200n8 loglevel=8 ignore_loglevel";
     };
 
     memory@48000000 {
@@ -70,6 +70,10 @@
         uart0: serial@500ca000 {
             compatible = "esp,esp32p4-uart";
             reg = <0x500ca000 0x1000>;
+
+            interrupt-parent = <&clic>;
+            interrupts = <28>;
+
             current-speed = <115200>;
             status = "okay";
         };

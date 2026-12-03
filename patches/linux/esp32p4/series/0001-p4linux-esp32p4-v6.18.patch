@@ -16,10 +16,10 @@ index 848e7149e..06c9b63ff 100644
  endmenu # "SoC selection"
 diff --git a/arch/riscv/configs/p4linux_esp32p4_defconfig b/arch/riscv/configs/p4linux_esp32p4_defconfig
 new file mode 100644
-index 000000000..13126d24d
+index 000000000..1d3af081d
 --- /dev/null
 +++ b/arch/riscv/configs/p4linux_esp32p4_defconfig
-@@ -0,0 +1,69 @@
+@@ -0,0 +1,72 @@
 +CONFIG_LOCALVERSION="-p4linux"
 +# CONFIG_LOCALVERSION_AUTO is not set
 +CONFIG_LOG_BUF_SHIFT=16
@@ -89,6 +89,9 @@ index 000000000..13126d24d
 +CONFIG_FRAME_WARN=2048
 +# CONFIG_FTRACE is not set
 +# CONFIG_RUNTIME_TESTING_MENU is not set
++CONFIG_SERIAL_ESP32P4_UART=y
++CONFIG_SERIAL_ESP32P4_EARLYCON=y
++CONFIG_TTY=y
 diff --git a/arch/riscv/include/asm/cacheflush.h b/arch/riscv/include/asm/cacheflush.h
 index 0092513c3..87097e643 100644
 --- a/arch/riscv/include/asm/cacheflush.h
@@ -162,10 +165,10 @@ index 000000000..05a6a0b6f
 +#endif
 diff --git a/arch/riscv/include/asm/esp32p4_intmatrix.h b/arch/riscv/include/asm/esp32p4_intmatrix.h
 new file mode 100644
-index 000000000..5f54d31fb
+index 000000000..6d31c1bc0
 --- /dev/null
 +++ b/arch/riscv/include/asm/esp32p4_intmatrix.h
-@@ -0,0 +1,22 @@
+@@ -0,0 +1,25 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +
 +#ifndef _ASM_RISCV_ESP32P4_INTMATRIX_H
@@ -179,6 +182,9 @@ index 000000000..5f54d31fb
 +
 +#define ESP32P4_INT_SOURCE_SYSTIMER0 53U
 +#define ESP32P4_HWIRQ_SYSTIMER0      27U
++
++#define ESP32P4_INT_SOURCE_UART0     31U
++#define ESP32P4_HWIRQ_UART0          28U
 +
 +int esp32p4_intmatrix_route(unsigned int source,
 +                           unsigned int hwirq,
@@ -2172,13 +2178,29 @@ index 000000000..ceebd1882
 +#endif /* CONFIG_ESP32P4_CLIC_SELFTEST */
 +
 diff --git a/drivers/tty/serial/Kconfig b/drivers/tty/serial/Kconfig
-index 282116765..326f4e4fb 100644
+index 282116765..65f871e0a 100644
 --- a/drivers/tty/serial/Kconfig
 +++ b/drivers/tty/serial/Kconfig
-@@ -1618,6 +1618,20 @@ config SERIAL_ESP32_ACM
+@@ -1618,6 +1618,36 @@ config SERIAL_ESP32_ACM
  	  When earlycon option is enabled the following kernel command line
  	  snippet may be used:
  	    earlycon=esp32s3acm,mmio32,0x60038000
++config SERIAL_ESP32P4_UART
++	bool "Espressif ESP32-P4 native UART support"
++	depends on ARCH_ESP32P4
++	select SERIAL_CORE
++	select SERIAL_CORE_CONSOLE
++	default n
++	help
++	  Native UART driver for the Espressif ESP32-P4
++	  RISC-V SoC.
++
++	  Provides interrupt-driven serial communication
++	  and Linux console support through ttyP4S0.
++
++	  The initial implementation requires the UART
++	  clock and pins to be configured by the bootloader.
++
 +config SERIAL_ESP32P4_EARLYCON
 +	bool "Espressif ESP32-P4 early serial console"
 +	depends on ARCH_ESP32P4
@@ -2197,15 +2219,17 @@ index 282116765..326f4e4fb 100644
  endmenu
  
 diff --git a/drivers/tty/serial/Makefile b/drivers/tty/serial/Makefile
-index a2ccbc508..506591d02 100644
+index a2ccbc508..07e15c66c 100644
 --- a/drivers/tty/serial/Makefile
 +++ b/drivers/tty/serial/Makefile
-@@ -100,3 +100,5 @@ obj-$(CONFIG_SERIAL_MCTRL_GPIO)	+= serial_mctrl_gpio.o
+@@ -100,3 +100,7 @@ obj-$(CONFIG_SERIAL_MCTRL_GPIO)	+= serial_mctrl_gpio.o
  
  obj-$(CONFIG_KGDB_SERIAL_CONSOLE) += kgdboc.o
  obj-$(CONFIG_SERIAL_NUVOTON_MA35D1) += ma35d1_serial.o
 +
 +obj-$(CONFIG_SERIAL_ESP32P4_EARLYCON) += esp32p4_earlycon.o
++
++obj-$(CONFIG_SERIAL_ESP32P4_UART) += esp32p4_uart.o
 diff --git a/drivers/tty/serial/esp32p4_earlycon.c b/drivers/tty/serial/esp32p4_earlycon.c
 new file mode 100644
 index 000000000..29ea31d76
@@ -2289,6 +2313,983 @@ index 000000000..29ea31d76
 +		    "esp,esp32p4-uart",
 +		    esp32p4_earlycon_setup);
 +
+diff --git a/drivers/tty/serial/esp32p4_uart.c b/drivers/tty/serial/esp32p4_uart.c
+new file mode 100644
+index 000000000..a30169c94
+--- /dev/null
++++ b/drivers/tty/serial/esp32p4_uart.c
+@@ -0,0 +1,865 @@
++// SPDX-License-Identifier: GPL-2.0-only
++
++/*
++ * Native ESP32-P4 UART driver.
++ *
++ * P4Linux project.
++ *
++ * Initial implementation inherits the UART clock,
++ * GPIO configuration and baud rate from the loader.
++ */
++
++#include <linux/bitfield.h>
++#include <linux/console.h>
++#include <linux/delay.h>
++#include <linux/interrupt.h>
++#include <linux/io.h>
++#include <linux/iopoll.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/platform_device.h>
++#include <linux/serial.h>
++#include <linux/serial_core.h>
++#include <linux/tty.h>
++#include <linux/tty_flip.h>
++
++#include <asm/esp32p4_intmatrix.h>
++
++#include "esp32p4_uart.h"
++
++#define DRIVER_NAME "esp32p4-uart"
++#define DEV_NAME    "ttyP"
++
++struct esp32p4_uart {
++	struct uart_port port;
++	u32 previous_route;
++	bool route_active;
++	bool rx_enabled;
++};
++
++static inline u32 p4_uart_read(struct uart_port *port,
++			      unsigned int reg)
++{
++	return readl(port->membase + reg);
++}
++
++static inline void p4_uart_write(struct uart_port *port,
++				unsigned int reg, u32 value)
++{
++	writel(value, port->membase + reg);
++}
++
++static inline void p4_uart_update_bits(struct uart_port *port,
++				      unsigned int reg,
++				      u32 mask, u32 value)
++{
++	u32 old = p4_uart_read(port, reg);
++
++	old &= ~mask;
++	old |= value & mask;
++
++	p4_uart_write(port, reg, old);
++}
++
++static inline unsigned int p4_uart_rx_count(struct uart_port *port)
++{
++	return FIELD_GET(P4_UART_RX_COUNT,
++			 p4_uart_read(port, P4_UART_STATUS));
++}
++
++static inline unsigned int p4_uart_tx_count(struct uart_port *port)
++{
++	return FIELD_GET(P4_UART_TX_COUNT,
++			 p4_uart_read(port, P4_UART_STATUS));
++}
++
++static inline bool p4_uart_tx_ready(struct uart_port *port)
++{
++	return p4_uart_tx_count(port) < P4_UART_FIFO_LIMIT;
++}
++
++static inline bool p4_uart_tx_idle(struct uart_port *port)
++{
++	u32 fsm = p4_uart_read(port, P4_UART_FSM_STATUS);
++
++	return !p4_uart_tx_count(port) &&
++	       !FIELD_GET(P4_UART_TX_FSM, fsm);
++}
++
++static inline void p4_uart_put_char(struct uart_port *port, u8 ch)
++{
++	p4_uart_write(port, P4_UART_FIFO, ch);
++}
++
++static inline u8 p4_uart_get_char(struct uart_port *port)
++{
++	return p4_uart_read(port, P4_UART_FIFO) & 0xff;
++}
++
++static inline void p4_uart_enable_irqs(struct uart_port *port,
++				      u32 mask)
++{
++	p4_uart_update_bits(port, P4_UART_INT_ENA, mask, mask);
++}
++
++static inline void p4_uart_disable_irqs(struct uart_port *port,
++				       u32 mask)
++{
++	p4_uart_update_bits(port, P4_UART_INT_ENA, mask, 0);
++}
++
++static inline void p4_uart_ack_irqs(struct uart_port *port,
++				   u32 mask)
++{
++	p4_uart_write(port, P4_UART_INT_CLR, mask);
++
++	/* Ensure peripheral acknowledgement is visible. */
++	p4_uart_read(port, P4_UART_INT_ST);
++}
++
++static int __maybe_unused p4_uart_sync(struct uart_port *port)
++{
++	u32 value;
++
++	p4_uart_write(port, P4_UART_REG_UPDATE, P4_UART_UPDATE);
++
++	return readl_poll_timeout_atomic(
++		port->membase + P4_UART_REG_UPDATE,
++		value,
++		!(value & P4_UART_UPDATE),
++		1,
++		1000);
++}
++
++static void __maybe_unused
++p4_uart_console_putchar(struct uart_port *port, u8 ch)
++{
++	u32 status;
++	int ret;
++
++	ret = readl_poll_timeout_atomic(
++		port->membase + P4_UART_STATUS,
++		status,
++		FIELD_GET(P4_UART_TX_COUNT, status) <
++			P4_UART_FIFO_LIMIT,
++		1,
++		20000);
++
++	if (!ret)
++		p4_uart_put_char(port, ch);
++}
++
++static unsigned int __maybe_unused
++p4_uart_tx_empty(struct uart_port *port)
++{
++	return p4_uart_tx_idle(port) ? TIOCSER_TEMT : 0;
++}
++
++/* Interrupt-driven UART operation */
++
++#define P4_UART_RX_WATERMARK    32U
++#define P4_UART_TX_WATERMARK    32U
++#define P4_UART_RX_TIMEOUT_BITS 20U
++#define P4_UART_RX_BUDGET       256U
++
++static int __maybe_unused
++p4_uart_configure_fifo(struct uart_port *port)
++{
++	p4_uart_write(port, P4_UART_INT_ENA, 0);
++	p4_uart_ack_irqs(port, P4_UART_INT_ALL);
++
++	p4_uart_update_bits(
++		port, P4_UART_CONF1,
++		P4_UART_RX_THRESHOLD | P4_UART_TX_THRESHOLD,
++		FIELD_PREP(P4_UART_RX_THRESHOLD,
++			   P4_UART_RX_WATERMARK) |
++		FIELD_PREP(P4_UART_TX_THRESHOLD,
++			   P4_UART_TX_WATERMARK));
++
++	p4_uart_update_bits(
++		port, P4_UART_TOUT_CONF,
++		P4_UART_RX_TOUT_EN | P4_UART_RX_TOUT_THR,
++		P4_UART_RX_TOUT_EN |
++		FIELD_PREP(P4_UART_RX_TOUT_THR,
++			   P4_UART_RX_TIMEOUT_BITS));
++
++	return p4_uart_sync(port);
++}
++
++/* Caller must hold port->lock. */
++
++static void p4_uart_stop_tx(struct uart_port *port)
++{
++	p4_uart_disable_irqs(port, P4_UART_TX_EMPTY);
++}
++
++static void p4_uart_transmit(struct uart_port *port)
++{
++	unsigned int used;
++	unsigned int pending;
++	u8 ch;
++
++	used = p4_uart_tx_count(port);
++
++	if (used >= P4_UART_FIFO_LIMIT) {
++		p4_uart_enable_irqs(port, P4_UART_TX_EMPTY);
++		return;
++	}
++
++	pending = uart_port_tx_limited(
++		port, ch,
++		P4_UART_FIFO_LIMIT - used,
++		p4_uart_tx_ready(port),
++		p4_uart_put_char(port, ch),
++		({}));
++
++	if (pending && !uart_tx_stopped(port))
++		p4_uart_enable_irqs(port, P4_UART_TX_EMPTY);
++	else
++		p4_uart_stop_tx(port);
++}
++
++static void __maybe_unused
++p4_uart_start_tx(struct uart_port *port)
++{
++	p4_uart_transmit(port);
++}
++
++static void __maybe_unused
++p4_uart_stop_rx(struct uart_port *port)
++{
++	p4_uart_disable_irqs(port, P4_UART_RX_IRQS);
++}
++
++static void __maybe_unused
++p4_uart_start_rx(struct uart_port *port)
++{
++	p4_uart_enable_irqs(port, P4_UART_RX_IRQS);
++}
++
++/* Caller must hold port->lock. */
++
++static void p4_uart_receive(struct uart_port *port, u32 status)
++{
++	unsigned int budget = P4_UART_RX_BUDGET;
++	struct tty_port *tport = &port->state->port;
++	struct esp32p4_uart *sport =
++		container_of(port, struct esp32p4_uart, port);
++
++	if (status & P4_UART_RX_OVERFLOW) {
++		port->icount.overrun++;
++
++		if (!(port->ignore_status_mask &
++		      P4_UART_RX_OVERFLOW))
++			tty_insert_flip_char(tport, 0, TTY_OVERRUN);
++	}
++
++	if (status & P4_UART_PARITY_ERR)
++		port->icount.parity++;
++
++	if (status & P4_UART_FRAME_ERR)
++		port->icount.frame++;
++
++	if (status & P4_UART_BREAK)
++		port->icount.brk++;
++
++	while (budget-- && p4_uart_rx_count(port)) {
++		u8 ch = p4_uart_get_char(port);
++
++		port->icount.rx++;
++
++		if (!sport->rx_enabled)
++			continue;
++
++		if (uart_handle_sysrq_char(port, ch))
++			continue;
++
++		uart_insert_char(port, 0, 0, ch, TTY_NORMAL);
++	}
++
++	tty_flip_buffer_push(tport);
++}
++
++static irqreturn_t __maybe_unused
++p4_uart_interrupt(int irq, void *dev_id)
++{
++	struct uart_port *port = dev_id;
++	unsigned long flags;
++	u32 status;
++
++	uart_port_lock_irqsave(port, &flags);
++
++	status = p4_uart_read(port, P4_UART_INT_ST);
++	status &= P4_UART_RX_IRQS | P4_UART_TX_EMPTY;
++
++	if (!status) {
++		uart_port_unlock_irqrestore(port, flags);
++		return IRQ_NONE;
++	}
++
++	/*
++	 * Acknowledge the captured interrupt sources before
++	 * servicing them, so subsequent events can be latched.
++	 */
++	p4_uart_ack_irqs(port, status);
++
++	if (status & P4_UART_RX_IRQS)
++		p4_uart_receive(port, status);
++
++	if (status & P4_UART_TX_EMPTY)
++		p4_uart_transmit(port);
++
++	uart_port_unlock_irqrestore(port, flags);
++
++	return IRQ_HANDLED;
++}
++
++/* UART lifecycle */
++
++static int __maybe_unused
++p4_uart_startup(struct uart_port *port)
++{
++	struct esp32p4_uart *sport;
++	unsigned long flags;
++	int ret;
++
++	sport = container_of(port, struct esp32p4_uart, port);
++
++	uart_port_lock_irqsave(port, &flags);
++
++	ret = p4_uart_configure_fifo(port);
++
++	uart_port_unlock_irqrestore(port, flags);
++
++	if (ret)
++		return ret;
++
++	ret = esp32p4_intmatrix_route(
++		ESP32P4_INT_SOURCE_UART0,
++		ESP32P4_HWIRQ_UART0,
++		&sport->previous_route);
++
++	if (ret)
++		return ret;
++
++	sport->route_active = true;
++
++	ret = request_irq(port->irq,
++			  p4_uart_interrupt,
++			  IRQF_TRIGGER_HIGH,
++			  DRIVER_NAME,
++			  port);
++
++	if (ret)
++		goto restore_route;
++
++	uart_port_lock_irqsave(port, &flags);
++
++	p4_uart_ack_irqs(port, P4_UART_INT_ALL);
++	p4_uart_enable_irqs(port, P4_UART_RX_IRQS);
++
++	uart_port_unlock_irqrestore(port, flags);
++
++	return 0;
++
++restore_route:
++	if (esp32p4_intmatrix_restore(
++		    ESP32P4_INT_SOURCE_UART0,
++		    sport->previous_route))
++		dev_err(port->dev,
++			"Failed to restore UART interrupt route\n");
++	else
++		sport->route_active = false;
++
++	return ret;
++}
++
++static void __maybe_unused
++p4_uart_shutdown(struct uart_port *port)
++{
++	struct esp32p4_uart *sport;
++	unsigned long flags;
++
++	sport = container_of(port, struct esp32p4_uart, port);
++
++	uart_port_lock_irqsave(port, &flags);
++
++	p4_uart_write(port, P4_UART_INT_ENA, 0);
++	p4_uart_ack_irqs(port, P4_UART_INT_ALL);
++
++	uart_port_unlock_irqrestore(port, flags);
++
++	free_irq(port->irq, port);
++
++	if (sport->route_active) {
++		if (esp32p4_intmatrix_restore(
++			    ESP32P4_INT_SOURCE_UART0,
++			    sport->previous_route))
++			dev_err(port->dev,
++				"Failed to restore UART interrupt route\n");
++		else
++			sport->route_active = false;
++	}
++}
++
++/* Linux serial core operations */
++
++static void p4_uart_set_mctrl(struct uart_port *port,
++			      unsigned int mctrl)
++{
++	/* Hardware modem control is not supported yet. */
++}
++
++static unsigned int p4_uart_get_mctrl(struct uart_port *port)
++{
++	return TIOCM_CAR | TIOCM_DSR | TIOCM_CTS;
++}
++
++static void p4_uart_set_termios(struct uart_port *port,
++			       struct ktermios *termios,
++			       const struct ktermios *old)
++{
++	unsigned long flags;
++	struct esp32p4_uart *sport =
++		container_of(port, struct esp32p4_uart, port);
++
++	/*
++	 * Initial implementation supports the fixed UART
++	 * configuration inherited from the bootloader:
++	 * 115200 baud, 8 data bits, no parity, 1 stop bit.
++	 */
++
++	termios->c_cflag &= ~(CSIZE | CSTOPB | PARENB |
++			     PARODD | CMSPAR | CRTSCTS);
++
++	termios->c_cflag |= CS8 | CLOCAL;
++
++	tty_termios_encode_baud_rate(termios,
++				    P4_UART_BAUD,
++				    P4_UART_BAUD);
++
++	uart_port_lock_irqsave(port, &flags);
++
++	uart_update_timeout(port, termios->c_cflag,
++			    P4_UART_BAUD);
++
++	port->read_status_mask = P4_UART_RX_OVERFLOW;
++
++	if (termios->c_iflag & INPCK)
++		port->read_status_mask |= P4_UART_PARITY_ERR |
++					  P4_UART_FRAME_ERR;
++
++	if (termios->c_iflag & (BRKINT | PARMRK))
++		port->read_status_mask |= P4_UART_BREAK;
++
++	port->ignore_status_mask = 0;
++
++	sport->rx_enabled = !!(termios->c_cflag & CREAD);
++
++	if (termios->c_iflag & IGNPAR)
++		port->ignore_status_mask |= P4_UART_PARITY_ERR |
++					    P4_UART_FRAME_ERR;
++
++	if (termios->c_iflag & IGNBRK) {
++		port->ignore_status_mask |= P4_UART_BREAK;
++
++		if (termios->c_iflag & IGNPAR)
++			port->ignore_status_mask |=
++				P4_UART_RX_OVERFLOW;
++	}
++
++	uart_port_unlock_irqrestore(port, flags);
++}
++
++static const char *p4_uart_type(struct uart_port *port)
++{
++	return port->type == PORT_GENERIC ?
++		"ESP32-P4 UART" : NULL;
++}
++
++static int p4_uart_request_port(struct uart_port *port)
++{
++	/*
++	 * MMIO resources are managed by the platform
++	 * driver using devm_ioremap_resource().
++	 */
++	return 0;
++}
++
++static void p4_uart_release_port(struct uart_port *port)
++{
++	/* Resources are released by devres. */
++}
++
++static void p4_uart_config_port(struct uart_port *port,
++				int flags)
++{
++	if (flags & UART_CONFIG_TYPE)
++		port->type = PORT_GENERIC;
++}
++
++static int p4_uart_verify_port(struct uart_port *port,
++			       struct serial_struct *ser)
++{
++	if (ser->type != PORT_UNKNOWN &&
++	    ser->type != PORT_GENERIC)
++		return -EINVAL;
++
++	if (ser->irq != port->irq)
++		return -EINVAL;
++
++	return 0;
++}
++
++static const struct uart_ops p4_uart_ops __maybe_unused = {
++	.tx_empty       = p4_uart_tx_empty,
++	.set_mctrl      = p4_uart_set_mctrl,
++	.get_mctrl      = p4_uart_get_mctrl,
++	.stop_tx        = p4_uart_stop_tx,
++	.start_tx       = p4_uart_start_tx,
++	.stop_rx        = p4_uart_stop_rx,
++	.start_rx       = p4_uart_start_rx,
++	.startup        = p4_uart_startup,
++	.shutdown       = p4_uart_shutdown,
++	.set_termios    = p4_uart_set_termios,
++	.type           = p4_uart_type,
++	.request_port   = p4_uart_request_port,
++	.release_port   = p4_uart_release_port,
++	.config_port    = p4_uart_config_port,
++	.verify_port    = p4_uart_verify_port,
++};
++
++
++/* Native Linux console */
++
++static struct uart_driver p4_uart_driver;
++
++static struct esp32p4_uart *p4_uart_ports[P4_UART_NR];
++
++static void p4_uart_console_write(struct console *co,
++				  const char *s,
++				  unsigned int count)
++{
++	struct esp32p4_uart *sport;
++	struct uart_port *port;
++	unsigned long flags;
++	bool locked = true;
++
++	if (co->index < 0 || co->index >= P4_UART_NR)
++		return;
++
++	sport = p4_uart_ports[co->index];
++	if (!sport)
++		return;
++
++	port = &sport->port;
++
++	if (port->sysrq)
++		locked = false;
++	else if (oops_in_progress)
++		locked = spin_trylock_irqsave(&port->lock, flags);
++	else
++		spin_lock_irqsave(&port->lock, flags);
++
++	uart_console_write(port, s, count,
++			   p4_uart_console_putchar);
++
++	if (locked)
++		spin_unlock_irqrestore(&port->lock, flags);
++}
++
++static int p4_uart_console_setup(struct console *co,
++				 char *options)
++{
++	struct esp32p4_uart *sport;
++	int baud = P4_UART_BAUD;
++	int bits = 8;
++	int parity = 'n';
++	int flow = 'n';
++
++	if (co->index < 0)
++		co->index = 0;
++
++	if (co->index >= P4_UART_NR) {
++		pr_err("esp32p4-uart: Invalid console index: %d\n",
++		       co->index);
++		return -ENODEV;
++	}
++
++	sport = p4_uart_ports[co->index];
++	if (!sport) {
++		pr_err("esp32p4-uart: Console port unavailable\n");
++		return -ENODEV;
++	}
++
++	if (options)
++		uart_parse_options(options, &baud,
++				   &parity, &bits, &flow);
++
++	if (baud != P4_UART_BAUD ||
++	    bits != 8 || parity != 'n' || flow != 'n') {
++		pr_err("esp32p4-uart: Unsupported console options\n");
++		return -EINVAL;
++	}
++
++	return uart_set_options(&sport->port, co,
++				baud, parity, bits, flow);
++}
++
++static struct console p4_uart_console = {
++	.name		= DEV_NAME,
++	.write		= p4_uart_console_write,
++	.device		= uart_console_device,
++	.setup		= p4_uart_console_setup,
++	.flags		= CON_PRINTBUFFER,
++	.index		= -1,
++	.data		= &p4_uart_driver,
++};
++
++/* UART driver registration */
++
++static struct uart_driver p4_uart_driver = {
++	.owner          = THIS_MODULE,
++	.driver_name    = DRIVER_NAME,
++	.dev_name       = DEV_NAME,
++	.major          = 0,
++	.minor          = 0,
++	.nr             = P4_UART_NR,
++	.cons           = &p4_uart_console,
++};
++
++
++
++/*
++ * Detect the UART clock inherited from the bootloader.
++ *
++ * The current driver preserves the hardware configuration
++ * established during early boot.
++ */
++static int p4_uart_detect_clock(struct uart_port *port)
++{
++	void __iomem *clkrst;
++	u32 ctrl110, ctrl111, clkdiv;
++	u32 source, source_freq;
++	u32 prediv, numerator, denominator;
++	u32 integer, fraction, divisor;
++	u32 baud;
++	const char *source_name;
++
++	clkrst = ioremap(P4_UART_CLKRST_BASE,
++			P4_UART_CLKRST_SIZE);
++	if (!clkrst)
++		return -ENOMEM;
++
++	ctrl110 = readl(clkrst + P4_UART_CLK_CTRL110);
++	ctrl111 = readl(clkrst + P4_UART_CLK_CTRL111);
++
++	iounmap(clkrst);
++
++	clkdiv = readl(port->membase + 0x14);
++
++	if (!(ctrl110 & P4_UART_CLK_ENABLE)) {
++		dev_err(port->dev, "UART clock disabled\n");
++		return -EINVAL;
++	}
++
++	source = FIELD_GET(P4_UART_CLK_SRC_MASK, ctrl110);
++
++	switch (source) {
++	case P4_UART_CLK_SRC_XTAL:
++		source_freq = P4_UART_XTAL_FREQ;
++		source_name = "XTAL";
++		break;
++
++	case P4_UART_CLK_SRC_PLL80M:
++		source_freq = P4_UART_PLL80M_FREQ;
++		source_name = "PLL_F80M";
++		break;
++
++	default:
++		dev_err(port->dev,
++			"Unsupported UART clock source: %u\n",
++			source);
++		return -EINVAL;
++	}
++
++	prediv = FIELD_GET(P4_UART_CLK_PREDIV_MASK,
++			   ctrl111) + 1;
++
++	numerator = FIELD_GET(P4_UART_CLK_NUM_MASK,
++			      ctrl111);
++
++	denominator = FIELD_GET(P4_UART_CLK_DEN_MASK,
++				ctrl111);
++
++	if (numerator) {
++		dev_err(port->dev,
++			"Unsupported fractional predivider: %u/%u\n",
++			numerator, denominator);
++		return -EINVAL;
++	}
++
++	integer = FIELD_GET(P4_UART_CLKDIV_INT_MASK,
++			    clkdiv);
++
++	fraction = FIELD_GET(P4_UART_CLKDIV_FRAC_MASK,
++			     clkdiv);
++
++	divisor = (integer << 4) | fraction;
++
++	if (!divisor)
++		return -EINVAL;
++
++	port->uartclk = source_freq / prediv;
++
++	baud = DIV_ROUND_CLOSEST(port->uartclk * 16U,
++				 divisor);
++
++	dev_info(port->dev,
++		 "Clock source: %s (%u Hz), predivider: %u\n",
++		 source_name, source_freq, prediv);
++
++	dev_info(port->dev,
++		 "UART clock: %u Hz, divisor: %u + %u/16\n",
++		 port->uartclk, integer, fraction);
++
++	dev_info(port->dev,
++		 "Effective baudrate: %u baud\n", baud);
++
++	return 0;
++}
++
++static int p4_uart_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct esp32p4_uart *sport;
++	struct uart_port *port;
++	struct resource *res;
++	int ret;
++
++	sport = devm_kzalloc(dev, sizeof(*sport), GFP_KERNEL);
++	if (!sport)
++		return -ENOMEM;
++
++	port = &sport->port;
++
++	ret = of_alias_get_id(dev->of_node, "serial");
++	if (ret < 0)
++		return ret;
++
++	if (ret >= P4_UART_NR)
++		return -EINVAL;
++
++	port->line = ret;
++
++	res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
++	if (!res)
++		return -ENODEV;
++
++	if (res->start != P4_UART0_BASE)
++		return -EINVAL;
++
++	port->mapbase = res->start;
++	port->mapsize = resource_size(res);
++
++	port->membase = devm_ioremap_resource(dev, res);
++	if (IS_ERR(port->membase))
++		return PTR_ERR(port->membase);
++
++	ret = platform_get_irq(pdev, 0);
++	if (ret < 0)
++		return ret;
++
++	port->irq = ret;
++	port->dev = dev;
++	port->type = PORT_GENERIC;
++	port->iotype = UPIO_MEM32;
++	port->fifosize = P4_UART_FIFO_SIZE;
++	port->flags = UPF_BOOT_AUTOCONF | UPF_FIXED_PORT |
++		      UPF_FIXED_TYPE;
++	port->ops = &p4_uart_ops;
++	port->has_sysrq = 0;
++
++	sport->rx_enabled = true;
++
++	spin_lock_init(&port->lock);
++
++	if (p4_uart_ports[port->line])
++		return -EBUSY;
++
++	ret = p4_uart_detect_clock(port);
++	if (ret)
++		return ret;
++
++	p4_uart_ports[port->line] = sport;
++
++	ret = uart_add_one_port(&p4_uart_driver, port);
++	if (ret) {
++		p4_uart_ports[port->line] = NULL;
++		return ret;
++	}
++
++	platform_set_drvdata(pdev, sport);
++
++	dev_info(dev,
++		 "Native UART registered: %s%u, MMIO %pa, IRQ %u\n",
++		 DEV_NAME, port->line, &port->mapbase, port->irq);
++
++	dev_info(dev,
++		 "Fixed configuration: 115200 baud, 8N1\n");
++
++	return 0;
++}
++
++static void p4_uart_remove(struct platform_device *pdev)
++{
++	struct esp32p4_uart *sport = platform_get_drvdata(pdev);
++
++	uart_remove_one_port(&p4_uart_driver, &sport->port);
++	p4_uart_ports[sport->port.line] = NULL;
++}
++
++static const struct of_device_id p4_uart_dt_ids[] = {
++	{ .compatible = "esp,esp32p4-uart" },
++	{ }
++};
++
++MODULE_DEVICE_TABLE(of, p4_uart_dt_ids);
++
++static struct platform_driver p4_uart_platform_driver = {
++	.probe = p4_uart_probe,
++	.remove = p4_uart_remove,
++	.driver = {
++		.name = DRIVER_NAME,
++		.of_match_table = p4_uart_dt_ids,
++	},
++};
++
++static int __init p4_uart_init(void)
++{
++	int ret;
++
++	ret = uart_register_driver(&p4_uart_driver);
++	if (ret)
++		return ret;
++
++	ret = platform_driver_register(&p4_uart_platform_driver);
++	if (ret) {
++		uart_unregister_driver(&p4_uart_driver);
++		return ret;
++	}
++
++	return 0;
++}
++
++static void __exit p4_uart_exit(void)
++{
++	platform_driver_unregister(&p4_uart_platform_driver);
++	uart_unregister_driver(&p4_uart_driver);
++}
++
++module_init(p4_uart_init);
++module_exit(p4_uart_exit);
++
++MODULE_DESCRIPTION("Native Espressif ESP32-P4 UART driver");
++MODULE_LICENSE("GPL");
+diff --git a/drivers/tty/serial/esp32p4_uart.h b/drivers/tty/serial/esp32p4_uart.h
+new file mode 100644
+index 000000000..657e64c7b
+--- /dev/null
++++ b/drivers/tty/serial/esp32p4_uart.h
+@@ -0,0 +1,100 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++
++#ifndef _ESP32P4_UART_H
++#define _ESP32P4_UART_H
++
++#include <linux/bits.h>
++
++/* UART hardware configuration */
++
++#define P4_UART0_BASE           0x500ca000UL
++#define P4_UART0_SOURCE         31U
++#define P4_UART0_HWIRQ          28U
++
++#define P4_UART_NR              1
++#define P4_UART_FIFO_SIZE       128U
++#define P4_UART_FIFO_LIMIT      127U
++#define P4_UART_BAUD            115200U
++
++/* Registers */
++
++#define P4_UART_FIFO            0x00
++#define P4_UART_INT_RAW         0x04
++#define P4_UART_INT_ST          0x08
++#define P4_UART_INT_ENA         0x0c
++#define P4_UART_INT_CLR         0x10
++#define P4_UART_CLKDIV          0x14
++#define P4_UART_STATUS          0x1c
++#define P4_UART_CONF0           0x20
++#define P4_UART_CONF1           0x24
++#define P4_UART_TOUT_CONF       0x64
++#define P4_UART_FSM_STATUS      0x70
++#define P4_UART_REG_UPDATE      0x98
++
++/* Interrupt bits */
++
++#define P4_UART_RX_FULL         BIT(0)
++#define P4_UART_TX_EMPTY        BIT(1)
++#define P4_UART_PARITY_ERR      BIT(2)
++#define P4_UART_FRAME_ERR       BIT(3)
++#define P4_UART_RX_OVERFLOW     BIT(4)
++#define P4_UART_BREAK           BIT(7)
++#define P4_UART_RX_TIMEOUT      BIT(8)
++#define P4_UART_TX_DONE         BIT(14)
++
++#define P4_UART_INT_ALL         GENMASK(18, 0)
++
++#define P4_UART_RX_IRQS         \
++    (P4_UART_RX_FULL | P4_UART_RX_TIMEOUT | \
++     P4_UART_RX_OVERFLOW | P4_UART_FRAME_ERR | \
++     P4_UART_PARITY_ERR | P4_UART_BREAK)
++
++/* FIFO status */
++
++#define P4_UART_RX_COUNT        GENMASK(7, 0)
++#define P4_UART_TX_COUNT        GENMASK(23, 16)
++
++/* FIFO interrupt thresholds */
++
++#define P4_UART_RX_THRESHOLD    GENMASK(7, 0)
++#define P4_UART_TX_THRESHOLD    GENMASK(15, 8)
++
++/* RX timeout */
++
++#define P4_UART_RX_TOUT_EN      BIT(0)
++#define P4_UART_RX_TOUT_THR     GENMASK(11, 2)
++
++/* Transmitter state machine */
++
++#define P4_UART_TX_FSM          GENMASK(7, 4)
++
++/* Register synchronization */
++
++#define P4_UART_UPDATE          BIT(0)
++#define P4_UART_POLL_LIMIT      1000000U
++
++
++/* UART0 clock configuration. */
++#define P4_UART_CLKRST_BASE         0x500e6068UL
++#define P4_UART_CLKRST_SIZE         8
++#define P4_UART_CLK_CTRL110         0x00
++#define P4_UART_CLK_CTRL111         0x04
++
++#define P4_UART_CLK_SRC_MASK        GENMASK(25, 24)
++#define P4_UART_CLK_ENABLE          BIT(26)
++
++#define P4_UART_CLK_PREDIV_MASK     GENMASK(7, 0)
++#define P4_UART_CLK_NUM_MASK        GENMASK(15, 8)
++#define P4_UART_CLK_DEN_MASK        GENMASK(23, 16)
++
++#define P4_UART_CLKDIV_INT_MASK     GENMASK(11, 0)
++#define P4_UART_CLKDIV_FRAC_MASK    GENMASK(23, 20)
++
++#define P4_UART_CLK_SRC_XTAL        0
++#define P4_UART_CLK_SRC_RTC         1
++#define P4_UART_CLK_SRC_PLL80M      2
++
++#define P4_UART_XTAL_FREQ           40000000U
++#define P4_UART_PLL80M_FREQ         80000000U
++
++#endif
 diff --git a/init/main.c b/init/main.c
 index 07a311681..cc01ffbcd 100644
 --- a/init/main.c

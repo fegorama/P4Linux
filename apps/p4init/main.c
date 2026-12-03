@@ -14,6 +14,8 @@
 #include <sys/types.h>
 #include <sys/wait.h>
 
+#include "uart_test.h"
+
 static int kmsg_fd = -1;
 static unsigned int passed;
 static unsigned int failed;
@@ -216,6 +218,8 @@ int main(void)
 
     log_msg("<6>[P4INIT] Tests: %u passed, %u failed\n",
             passed, failed);
+
+    test_uart();
 
     for (;;) {
         sleep(5);
