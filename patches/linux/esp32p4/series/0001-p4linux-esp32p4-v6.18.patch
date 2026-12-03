@@ -1,0 +1,1992 @@
+diff --git a/arch/riscv/Kconfig.socs b/arch/riscv/Kconfig.socs
+index 848e7149e..06c9b63ff 100644
+--- a/arch/riscv/Kconfig.socs
++++ b/arch/riscv/Kconfig.socs
+@@ -98,4 +98,11 @@ config SOC_CANAAN_K210
+ 	help
+ 	  This enables support for Canaan Kendryte K210 SoC platform hardware.
+ 
++config ARCH_ESP32P4
++    bool "Espressif ESP32-P4 SoC"
++    depends on 32BIT && RISCV_M_MODE && !MMU && !SMP
++    help
++      Enable native Linux support for the Espressif ESP32-P4
++      RISC-V SoC operating in machine mode without an MMU.
++
+ endmenu # "SoC selection"
+diff --git a/arch/riscv/configs/p4linux_esp32p4_defconfig b/arch/riscv/configs/p4linux_esp32p4_defconfig
+new file mode 100644
+index 000000000..13126d24d
+--- /dev/null
++++ b/arch/riscv/configs/p4linux_esp32p4_defconfig
+@@ -0,0 +1,69 @@
++CONFIG_LOCALVERSION="-p4linux"
++# CONFIG_LOCALVERSION_AUTO is not set
++CONFIG_LOG_BUF_SHIFT=16
++CONFIG_BLK_DEV_INITRD=y
++# CONFIG_RD_BZIP2 is not set
++# CONFIG_RD_LZMA is not set
++# CONFIG_RD_XZ is not set
++# CONFIG_RD_LZO is not set
++# CONFIG_RD_LZ4 is not set
++CONFIG_CC_OPTIMIZE_FOR_SIZE=y
++CONFIG_EXPERT=y
++# CONFIG_FHANDLE is not set
++CONFIG_BASE_SMALL=y
++# CONFIG_EPOLL is not set
++# CONFIG_SIGNALFD is not set
++# CONFIG_TIMERFD is not set
++# CONFIG_EVENTFD is not set
++# CONFIG_AIO is not set
++# CONFIG_IO_URING is not set
++# CONFIG_ADVISE_SYSCALLS is not set
++# CONFIG_KALLSYMS is not set
++# CONFIG_MMU is not set
++CONFIG_ARCH_ESP32P4=y
++CONFIG_NONPORTABLE=y
++CONFIG_ARCH_RV32I=y
++CONFIG_CMODEL_MEDANY=y
++# CONFIG_FPU is not set
++CONFIG_JUMP_LABEL=y
++# CONFIG_COMPAT_32BIT_TIME is not set
++CONFIG_PARTITION_ADVANCED=y
++# CONFIG_MSDOS_PARTITION is not set
++# CONFIG_EFI_PARTITION is not set
++# CONFIG_MQ_IOSCHED_DEADLINE is not set
++# CONFIG_MQ_IOSCHED_KYBER is not set
++CONFIG_BINFMT_FLAT=y
++# CONFIG_COREDUMP is not set
++CONFIG_SLUB_TINY=y
++# CONFIG_COMPAT_BRK is not set
++# CONFIG_VM_EVENT_COUNTERS is not set
++CONFIG_DEVTMPFS=y
++CONFIG_DEVTMPFS_MOUNT=y
++# CONFIG_FW_LOADER is not set
++# CONFIG_ALLOW_DEV_COREDUMP is not set
++CONFIG_VIRTIO_BLK=y
++# CONFIG_INPUT_KEYBOARD is not set
++# CONFIG_INPUT_MOUSE is not set
++# CONFIG_SERIO is not set
++# CONFIG_LEGACY_PTYS is not set
++# CONFIG_LDISC_AUTOLOAD is not set
++# CONFIG_HW_RANDOM is not set
++# CONFIG_DEVMEM is not set
++CONFIG_POWER_RESET=y
++CONFIG_POWER_RESET_SYSCON=y
++CONFIG_POWER_RESET_SYSCON_POWEROFF=y
++# CONFIG_HWMON is not set
++# CONFIG_HID is not set
++# CONFIG_USB_SUPPORT is not set
++CONFIG_VIRTIO_MMIO=y
++CONFIG_VIRTIO_MMIO_CMDLINE_DEVICES=y
++CONFIG_GOLDFISH=y
++CONFIG_ESP32P4_CLIC_SELFTEST=y
++CONFIG_EXT2_FS=y
++# CONFIG_DNOTIFY is not set
++# CONFIG_INOTIFY_USER is not set
++# CONFIG_MISC_FILESYSTEMS is not set
++CONFIG_PRINTK_TIME=y
++CONFIG_FRAME_WARN=2048
++# CONFIG_FTRACE is not set
++# CONFIG_RUNTIME_TESTING_MENU is not set
+diff --git a/arch/riscv/include/asm/csr.h b/arch/riscv/include/asm/csr.h
+index 4a37a9839..d9d5dd29b 100644
+--- a/arch/riscv/include/asm/csr.h
++++ b/arch/riscv/include/asm/csr.h
+@@ -577,4 +577,25 @@
+ 
+ #endif /* __ASSEMBLER__ */
+ 
++/* Espressif ESP32-P4 Core Local Interrupt Controller */
++#ifdef CONFIG_ARCH_ESP32P4
++
++#define CSR_CLIC_MTVT           0x307
++#define CSR_CLIC_MINTSTATUS     0x346
++
++#define CLIC_MTVEC_MODE         0x3
++#define CLIC_MTVEC_ALIGNMENT    64
++
++#define CLIC_MCAUSE_IRQ         0x80000000
++#define CLIC_MCAUSE_MPIE        0x08000000
++#define CLIC_MCAUSE_MPP         0x30000000
++#define CLIC_MCAUSE_MPP_M       0x30000000
++#define CLIC_MCAUSE_MPIL        0x00ff0000
++#define CLIC_MCAUSE_CODE        0x00000fff
++#define CLIC_MCAUSE_NORMAL_MASK 0x80000fff
++
++#define CLIC_IRQ_COUNT          48
++
++#endif
++
+ #endif /* _ASM_RISCV_CSR_H */
+diff --git a/arch/riscv/include/asm/esp32p4_intmatrix.h b/arch/riscv/include/asm/esp32p4_intmatrix.h
+new file mode 100644
+index 000000000..5f54d31fb
+--- /dev/null
++++ b/arch/riscv/include/asm/esp32p4_intmatrix.h
+@@ -0,0 +1,22 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++
++#ifndef _ASM_RISCV_ESP32P4_INTMATRIX_H
++#define _ASM_RISCV_ESP32P4_INTMATRIX_H
++
++#include <linux/types.h>
++
++#define ESP32P4_INTMATRIX_SOURCES 128U
++#define ESP32P4_INTMATRIX_IRQ_MIN 16U
++#define ESP32P4_INTMATRIX_IRQ_MAX 47U
++
++#define ESP32P4_INT_SOURCE_SYSTIMER0 53U
++#define ESP32P4_HWIRQ_SYSTIMER0      27U
++
++int esp32p4_intmatrix_route(unsigned int source,
++                           unsigned int hwirq,
++                           u32 *previous);
++
++int esp32p4_intmatrix_restore(unsigned int source,
++                             u32 previous);
++
++#endif
+diff --git a/arch/riscv/include/asm/esp32p4_timer.h b/arch/riscv/include/asm/esp32p4_timer.h
+new file mode 100644
+index 000000000..7edb5c524
+--- /dev/null
++++ b/arch/riscv/include/asm/esp32p4_timer.h
+@@ -0,0 +1,12 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef _ASM_RISCV_ESP32P4_TIMER_H
++#define _ASM_RISCV_ESP32P4_TIMER_H
++
++#include <linux/types.h>
++
++#define ESP32P4_SYSTIMER_FREQ    16000000UL
++#define ESP32P4_SYSTIMER_BITS    52
++
++u64 esp32p4_systimer_read(void);
++
++#endif
+diff --git a/arch/riscv/include/asm/ptrace.h b/arch/riscv/include/asm/ptrace.h
+index addc81881..ee18023a5 100644
+--- a/arch/riscv/include/asm/ptrace.h
++++ b/arch/riscv/include/asm/ptrace.h
+@@ -53,6 +53,11 @@ struct pt_regs {
+ 	unsigned long cause;
+ 	/* a0 value before the syscall */
+ 	unsigned long orig_a0;
++
++	#ifdef CONFIG_ARCH_ESP32P4
++		/* Raw CLIC machine cause for trap return */
++		unsigned long clic_mcause;
++	#endif
+ };
+ 
+ #define PTRACE_SYSEMU			0x1f
+diff --git a/arch/riscv/include/asm/timex.h b/arch/riscv/include/asm/timex.h
+index a06697846..cefe985a9 100644
+--- a/arch/riscv/include/asm/timex.h
++++ b/arch/riscv/include/asm/timex.h
+@@ -10,7 +10,23 @@
+ 
+ typedef unsigned long cycles_t;
+ 
+-#ifdef CONFIG_RISCV_M_MODE
++#if defined(CONFIG_ARCH_ESP32P4)
++
++#include <asm/esp32p4_timer.h>
++
++static inline cycles_t get_cycles(void)
++{
++    return (cycles_t)esp32p4_systimer_read();
++}
++#define get_cycles get_cycles
++
++static inline u32 get_cycles_hi(void)
++{
++    return (u32)(esp32p4_systimer_read() >> 32);
++}
++#define get_cycles_hi get_cycles_hi
++
++#elif defined(CONFIG_RISCV_M_MODE)
+ 
+ #include <asm/clint.h>
+ 
+@@ -62,7 +78,12 @@ static inline u32 get_cycles_hi(void)
+ 
+ #endif /* !CONFIG_RISCV_M_MODE */
+ 
+-#ifdef CONFIG_64BIT
++#if defined(CONFIG_ARCH_ESP32P4)
++static inline u64 get_cycles64(void)
++{
++    return esp32p4_systimer_read();
++}
++#elif defined(CONFIG_64BIT)
+ static inline u64 get_cycles64(void)
+ {
+ 	return get_cycles();
+diff --git a/arch/riscv/kernel/Makefile b/arch/riscv/kernel/Makefile
+index f60fce69b..07ccd1a87 100644
+--- a/arch/riscv/kernel/Makefile
++++ b/arch/riscv/kernel/Makefile
+@@ -125,3 +125,8 @@ obj-$(CONFIG_ACPI)		+= acpi.o
+ obj-$(CONFIG_ACPI_NUMA)	+= acpi_numa.o
+ 
+ obj-$(CONFIG_GENERIC_CPU_VULNERABILITIES) += bugs.o
++
++# ESP32-P4 native architectural timer
++obj-$(CONFIG_ARCH_ESP32P4) += esp32p4_timer.o
++
++obj-$(CONFIG_ARCH_ESP32P4) += esp32p4_intmatrix.o
+diff --git a/arch/riscv/kernel/asm-offsets.c b/arch/riscv/kernel/asm-offsets.c
+index 7d42d3b8a..c4a7c1e42 100644
+--- a/arch/riscv/kernel/asm-offsets.c
++++ b/arch/riscv/kernel/asm-offsets.c
+@@ -126,6 +126,9 @@ void asm_offsets(void)
+ 	OFFSET(PT_STATUS, pt_regs, status);
+ 	OFFSET(PT_BADADDR, pt_regs, badaddr);
+ 	OFFSET(PT_CAUSE, pt_regs, cause);
++	#ifdef CONFIG_ARCH_ESP32P4
++		OFFSET(PT_CLIC_MCAUSE, pt_regs, clic_mcause);
++	#endif
+ 
+ 	OFFSET(SUSPEND_CONTEXT_REGS, suspend_context, regs);
+ 
+diff --git a/arch/riscv/kernel/entry.S b/arch/riscv/kernel/entry.S
+index 9b9dec689..69bb2ac59 100644
+--- a/arch/riscv/kernel/entry.S
++++ b/arch/riscv/kernel/entry.S
+@@ -92,6 +92,9 @@
+ 	REG_L	a0, TASK_TI_A0(tp)
+ .endm
+ 
++#ifdef CONFIG_ARCH_ESP32P4
++	.balign 64
++#endif
+ 
+ SYM_CODE_START(handle_exception)
+ 	/*
+@@ -156,6 +159,16 @@ SYM_CODE_START(handle_exception)
+ 	REG_S s1, PT_STATUS(sp)
+ 	REG_S s2, PT_EPC(sp)
+ 	REG_S s3, PT_BADADDR(sp)
++
++#ifdef CONFIG_ARCH_ESP32P4
++	/* Preserve the complete CLIC machine cause */
++	REG_S s4, PT_CLIC_MCAUSE(sp)
++
++	/* Normalize the cause for generic Linux exception handling */
++	li t0, CLIC_MCAUSE_NORMAL_MASK
++	and s4, s4, t0
++#endif
++
+ 	REG_S s4, PT_CAUSE(sp)
+ 	REG_S s5, PT_TP(sp)
+ 
+@@ -263,6 +276,33 @@ SYM_CODE_START_NOALIGN(ret_from_exception)
+ 	REG_L  a2, PT_EPC(sp)
+ 	REG_SC x0, a2, PT_EPC(sp)
+ 
++#ifdef CONFIG_ARCH_ESP32P4
++	/*
++	 * Restore the raw CLIC cause, including the previous
++	 * interrupt level, but synchronize MPP and MPIE with
++	 * the final Linux return context.
++	 */
++	REG_L t0, PT_CLIC_MCAUSE(sp)
++
++	/* Clear saved CLIC MPP and MPIE */
++	li t1, (CLIC_MCAUSE_MPP | CLIC_MCAUSE_MPIE)
++	not t1, t1
++	and t0, t0, t1
++
++	/* Transfer mstatus.MPP[12:11] to mcause.MPP[29:28] */
++	li t1, SR_MPP
++	and t1, a0, t1
++	slli t1, t1, 17
++	or t0, t0, t1
++
++	/* Transfer mstatus.MPIE[7] to mcause.MPIE[27] */
++	andi t1, a0, SR_PIE
++	slli t1, t1, 20
++	or t0, t0, t1
++
++	csrw CSR_CAUSE, t0
++#endif
++
+ 	csrw CSR_STATUS, a0
+ 	csrw CSR_EPC, a2
+ 
+diff --git a/arch/riscv/kernel/esp32p4_intmatrix.c b/arch/riscv/kernel/esp32p4_intmatrix.c
+new file mode 100644
+index 000000000..1d41a2994
+--- /dev/null
++++ b/arch/riscv/kernel/esp32p4_intmatrix.c
+@@ -0,0 +1,118 @@
++// SPDX-License-Identifier: GPL-2.0-only
++
++#define pr_fmt(fmt) "esp32p4-intmatrix: " fmt
++
++#include <linux/types.h>
++#include <linux/io.h>
++#include <linux/errno.h>
++#include <linux/printk.h>
++
++#include <asm/irqflags.h>
++#include <asm/esp32p4_intmatrix.h>
++
++#define P4_INTMATRIX_BASE  0x500d6000UL
++#define P4_ROUTE_MASK      0x3fU
++
++static inline void __iomem *p4_route_reg(unsigned int source)
++{
++    return (void __iomem *)
++        (P4_INTMATRIX_BASE + source * sizeof(u32));
++}
++
++static inline void p4_matrix_fence(void)
++{
++    asm volatile("fence iorw, iorw" ::: "memory");
++}
++
++int esp32p4_intmatrix_route(unsigned int source,
++                           unsigned int hwirq,
++                           u32 *previous)
++{
++    unsigned long flags;
++    unsigned int i;
++    u32 old;
++    u32 value;
++    int ret = 0;
++
++    if (!previous ||
++        source >= ESP32P4_INTMATRIX_SOURCES ||
++        hwirq < ESP32P4_INTMATRIX_IRQ_MIN ||
++        hwirq > ESP32P4_INTMATRIX_IRQ_MAX)
++        return -EINVAL;
++
++    flags = arch_local_irq_save();
++
++    /*
++     * Do not allow two peripheral sources to share
++     * the same hardware interrupt in this implementation.
++     */
++
++    for (i = 0; i < ESP32P4_INTMATRIX_SOURCES; i++) {
++        if (i == source)
++            continue;
++
++        value = readl(p4_route_reg(i));
++
++        if ((value & P4_ROUTE_MASK) == hwirq) {
++            ret = -EBUSY;
++            goto out;
++        }
++    }
++
++    old = readl(p4_route_reg(source));
++
++    value = (old & ~P4_ROUTE_MASK) | hwirq;
++
++    writel(value, p4_route_reg(source));
++    p4_matrix_fence();
++
++    if ((readl(p4_route_reg(source)) &
++         P4_ROUTE_MASK) != hwirq) {
++
++        writel(old, p4_route_reg(source));
++        p4_matrix_fence();
++        readl(p4_route_reg(source));
++
++        ret = -EIO;
++        goto out;
++    }
++
++    *previous = old;
++
++out:
++    arch_local_irq_restore(flags);
++
++    if (ret)
++        pr_err("Routing source %u to HWIRQ %u failed: %d\n",
++               source, hwirq, ret);
++    else
++        pr_info("Source %u routed to HWIRQ %u\n",
++                source, hwirq);
++
++    return ret;
++}
++
++int esp32p4_intmatrix_restore(unsigned int source,
++                             u32 previous)
++{
++    unsigned long flags;
++    u32 value;
++
++    if (source >= ESP32P4_INTMATRIX_SOURCES)
++        return -EINVAL;
++
++    flags = arch_local_irq_save();
++
++    writel(previous, p4_route_reg(source));
++    p4_matrix_fence();
++
++    value = readl(p4_route_reg(source));
++
++    arch_local_irq_restore(flags);
++
++    if ((value & P4_ROUTE_MASK) !=
++        (previous & P4_ROUTE_MASK))
++        return -EIO;
++
++    return 0;
++}
+diff --git a/arch/riscv/kernel/esp32p4_timer.c b/arch/riscv/kernel/esp32p4_timer.c
+new file mode 100644
+index 000000000..fea1f7a12
+--- /dev/null
++++ b/arch/riscv/kernel/esp32p4_timer.c
+@@ -0,0 +1,85 @@
++// SPDX-License-Identifier: GPL-2.0-only
++
++#include <linux/types.h>
++#include <linux/io.h>
++#include <linux/export.h>
++#include <linux/compiler.h>
++
++#include <asm/csr.h>
++#include <asm/irqflags.h>
++#include <asm/processor.h>
++#include <asm/esp32p4_timer.h>
++
++#define P4_TIMER_BASE       0x500e2000UL
++
++#define P4_UNIT0_OP         0x04
++#define P4_VALUE_HI         0x40
++#define P4_VALUE_LO         0x44
++
++#define P4_UPDATE           (1U << 30)
++#define P4_VALID            (1U << 29)
++#define P4_HIGH_MASK        0x000fffffU
++
++#define P4_SNAPSHOT_TIMEOUT 10000000U
++
++static inline void __iomem *p4_timer_reg(unsigned long offset)
++{
++    return (void __iomem *)(P4_TIMER_BASE + offset);
++}
++
++u64 notrace esp32p4_systimer_read(void)
++{
++    unsigned long flags;
++    u32 timeout;
++    u32 hi;
++    u32 lo;
++    u32 lo_check;
++
++    flags = arch_local_irq_save();
++
++    writel_relaxed(P4_UPDATE,
++                   p4_timer_reg(P4_UNIT0_OP));
++
++    asm volatile("fence iorw, iorw" ::: "memory");
++
++    timeout = P4_SNAPSHOT_TIMEOUT;
++
++    while (!(readl_relaxed(p4_timer_reg(P4_UNIT0_OP)) &
++             P4_VALID)) {
++        if (!--timeout)
++            goto fail;
++
++        cpu_relax();
++    }
++
++    timeout = P4_SNAPSHOT_TIMEOUT;
++
++    do {
++        lo = readl_relaxed(p4_timer_reg(P4_VALUE_LO));
++
++        hi = readl_relaxed(p4_timer_reg(P4_VALUE_HI))
++             & P4_HIGH_MASK;
++
++        lo_check = readl_relaxed(
++            p4_timer_reg(P4_VALUE_LO));
++
++        if (!--timeout)
++            goto fail;
++
++    } while (lo != lo_check);
++
++    arch_local_irq_restore(flags);
++
++    return ((u64)hi << 32) | lo;
++
++fail:
++    /*
++     * The hardware counter is mandatory for this platform.
++     * Continuing with a frozen counter could deadlock
++     * delay loops and corrupt kernel timekeeping.
++     */
++    for (;;)
++        cpu_relax();
++}
++
++EXPORT_SYMBOL_GPL(esp32p4_systimer_read);
+diff --git a/arch/riscv/kernel/head.S b/arch/riscv/kernel/head.S
+index bdf3352ac..cc5ce5868 100644
+--- a/arch/riscv/kernel/head.S
++++ b/arch/riscv/kernel/head.S
+@@ -174,7 +174,12 @@ secondary_start_sbi:
+ 	call smp_callin
+ #endif /* CONFIG_SMP */
+ 
+-.align 2
++#ifdef CONFIG_ARCH_ESP32P4
++	.balign 64
++#else
++	.align 2
++#endif
++
+ .Lsecondary_park:
+ 	/*
+ 	 * Park this hart if we:
+@@ -185,26 +190,70 @@ secondary_start_sbi:
+ 	wfi
+ 	j .Lsecondary_park
+ 
+-.align 2
++	.align 2
+ .Lsetup_trap_vector:
+-	/* Set trap vector to exception handler */
+-	la a0, handle_exception
++
++#ifdef CONFIG_ARCH_ESP32P4
++	/* Initialize the CLIC vector table after relocation */
++	lla a0, esp32p4_clic_vectors
++	lla a1, handle_exception
++	li a2, CLIC_IRQ_COUNT
++
++.Lclic_fill_vectors:
++	sw a1, 0(a0)
++	addi a0, a0, 4
++	addi a2, a2, -1
++	bnez a2, .Lclic_fill_vectors
++
++	fence rw, rw
++
++	/* Install the hardware interrupt vector table */
++	lla a0, esp32p4_clic_vectors
++	csrw CSR_CLIC_MTVT, a0
++
++	/* Initialize the kernel scratch register */
++	csrw CSR_SCRATCH, zero
++
++	/* Install the exception vector in CLIC mode */
++	lla a0, handle_exception
++	ori a0, a0, CLIC_MTVEC_MODE
+ 	csrw CSR_TVEC, a0
+ 
+-	/*
+-	 * Set sup0 scratch register to 0, indicating to exception vector that
+-	 * we are presently executing in kernel.
+-	 */
++	fence.i
++
++#else
++
++	/* Standard RISC-V exception vector */
++	la a0, handle_exception
++	csrw CSR_TVEC, a0
+ 	csrw CSR_SCRATCH, zero
++
++#endif
++
+ 	ret
+ 
+ SYM_CODE_END(_start)
+ 
+ SYM_CODE_START(_start_kernel)
++
++#ifdef CONFIG_ARCH_ESP32P4
++
++	/* Disable global machine interrupts */
++	csrci CSR_STATUS, SR_IE
++
++	/* Install an early CLIC exception vector */
++	lla a3, .Lsecondary_park
++	ori a3, a3, CLIC_MTVEC_MODE
++	csrw CSR_TVEC, a3
++
++#else
++
+ 	/* Mask all interrupts */
+ 	csrw CSR_IE, zero
+ 	csrw CSR_IP, zero
+ 
++#endif
++
+ #ifdef CONFIG_RISCV_M_MODE
+ 	/* flush the instruction cache */
+ 	fence.i
+@@ -217,6 +266,8 @@ SYM_CODE_START(_start_kernel)
+ 	 * not implement PMPs, so we set up a quick trap handler to just skip
+ 	 * touching the PMPs on any trap.
+ 	 */
++#ifndef CONFIG_ARCH_ESP32P4
++
+ 	la a0, .Lpmp_done
+ 	csrw CSR_TVEC, a0
+ 
+@@ -224,9 +275,12 @@ SYM_CODE_START(_start_kernel)
+ 	csrw CSR_PMPADDR0, a0
+ 	li a0, (PMP_A_NAPOT | PMP_R | PMP_W | PMP_X)
+ 	csrw CSR_PMPCFG0, a0
+-.align 2
++
++	.align 2
+ .Lpmp_done:
+ 
++#endif
++
+ 	/*
+ 	 * The hartid in a0 is expected later on, and we have no firmware
+ 	 * to hand it to us.
+@@ -316,9 +370,17 @@ SYM_CODE_START(_start_kernel)
+ 	mv a0, a1
+ #endif /* CONFIG_BUILTIN_DTB */
+ 	/* Set trap vector to spin forever to help debug */
++
++#ifdef CONFIG_ARCH_ESP32P4
++	lla a3, .Lsecondary_park
++	ori a3, a3, CLIC_MTVEC_MODE
++#else
+ 	la a3, .Lsecondary_park
++#endif
++
+ 	csrw CSR_TVEC, a3
+ 	call setup_vm
++
+ #ifdef CONFIG_MMU
+ 	la a0, early_pg_dir
+ 	XIP_FIXUP_OFFSET a0
+@@ -471,3 +533,20 @@ SYM_CODE_START_LOCAL(reset_regs)
+ 	ret
+ SYM_CODE_END(reset_regs)
+ #endif /* CONFIG_RISCV_M_MODE */
++
++#ifdef CONFIG_ARCH_ESP32P4
++
++	.pushsection .bss, "aw", @nobits
++	.balign 64
++
++	.global esp32p4_clic_vectors
++	.type esp32p4_clic_vectors, @object
++
++esp32p4_clic_vectors:
++	.space (CLIC_IRQ_COUNT * 4)
++
++	.size esp32p4_clic_vectors, . - esp32p4_clic_vectors
++
++	.popsection
++
++#endif
+diff --git a/arch/riscv/kernel/process.c b/arch/riscv/kernel/process.c
+index 31a392993..b72a4b731 100644
+--- a/arch/riscv/kernel/process.c
++++ b/arch/riscv/kernel/process.c
+@@ -144,6 +144,10 @@ void start_thread(struct pt_regs *regs, unsigned long pc,
+ 	unsigned long sp)
+ {
+ 	regs->status = SR_PIE;
++	#ifdef CONFIG_ARCH_ESP32P4
++		regs->clic_mcause = CLIC_MCAUSE_MPIE;
++	#endif
++
+ 	if (has_fpu()) {
+ 		regs->status |= SR_FS_INITIAL;
+ 		/*
+@@ -240,12 +244,19 @@ int copy_thread(struct task_struct *p, const struct kernel_clone_args *args)
+ 		memset(childregs, 0, sizeof(struct pt_regs));
+ 		/* Supervisor/Machine, irqs on: */
+ 		childregs->status = SR_PP | SR_PIE;
++		#ifdef CONFIG_ARCH_ESP32P4
++			childregs->clic_mcause =
++				CLIC_MCAUSE_MPP_M | CLIC_MCAUSE_MPIE;
++		#endif
+ 
+ 		p->thread.s[0] = (unsigned long)args->fn;
+ 		p->thread.s[1] = (unsigned long)args->fn_arg;
+ 		p->thread.ra = (unsigned long)ret_from_fork_kernel_asm;
+ 	} else {
+ 		*childregs = *(current_pt_regs());
++		#ifdef CONFIG_ARCH_ESP32P4
++			childregs->clic_mcause = CLIC_MCAUSE_MPIE;
++		#endif
+ 		/* Turn off status.VS */
+ 		riscv_v_vstate_off(childregs);
+ 		if (usp) /* User fork */
+diff --git a/drivers/clocksource/Kconfig b/drivers/clocksource/Kconfig
+index ffcd23668..c01b257f6 100644
+--- a/drivers/clocksource/Kconfig
++++ b/drivers/clocksource/Kconfig
+@@ -783,3 +783,12 @@ config NXP_STM_TIMER
+           s32g NXP platform series.
+ 
+ endmenu
++
++config ESP32P4_SYSTIMER
++	bool "Espressif ESP32-P4 native system timer"
++	depends on ARCH_ESP32P4
++	select TIMER_OF
++	default y
++	help
++	  Enable the native 52-bit, 16 MHz system timer
++	  available on the Espressif ESP32-P4 SoC.
+diff --git a/drivers/clocksource/Makefile b/drivers/clocksource/Makefile
+index ec4452ee9..1f9c69294 100644
+--- a/drivers/clocksource/Makefile
++++ b/drivers/clocksource/Makefile
+@@ -95,3 +95,7 @@ obj-$(CONFIG_CLKSRC_LOONGSON1_PWM)	+= timer-loongson1-pwm.o
+ obj-$(CONFIG_EP93XX_TIMER)		+= timer-ep93xx.o
+ obj-$(CONFIG_RALINK_TIMER)		+= timer-ralink.o
+ obj-$(CONFIG_NXP_STM_TIMER)		+= timer-nxp-stm.o
++
++obj-$(CONFIG_ESP32P4_SYSTIMER) += timer-esp32p4.o
++
++obj-$(CONFIG_ESP32P4_SYSTIMER) += timer-esp32p4-event.o
+diff --git a/drivers/clocksource/timer-esp32p4-event.c b/drivers/clocksource/timer-esp32p4-event.c
+new file mode 100644
+index 000000000..c16f54df2
+--- /dev/null
++++ b/drivers/clocksource/timer-esp32p4-event.c
+@@ -0,0 +1,272 @@
++// SPDX-License-Identifier: GPL-2.0-only
++
++#define pr_fmt(fmt) "esp32p4-clockevent: " fmt
++
++#include <linux/init.h>
++#include <linux/clockchips.h>
++#include <linux/interrupt.h>
++#include <linux/irqdomain.h>
++#include <linux/of_irq.h>
++#include <linux/io.h>
++#include <linux/errno.h>
++#include <linux/cpumask.h>
++#include <linux/jiffies.h>
++#include <linux/bits.h>
++
++#include <asm/esp32p4_timer.h>
++#include <asm/esp32p4_intmatrix.h>
++
++#define P4_TIMER_BASE       0x500e2000UL
++
++#define P4_CONF             0x00
++#define P4_TARGET0_HI       0x1c
++#define P4_TARGET0_LO       0x20
++#define P4_TARGET0_CONF     0x34
++#define P4_COMP0_LOAD       0x50
++#define P4_INT_ENA          0x64
++#define P4_INT_RAW          0x68
++#define P4_INT_CLR          0x6c
++#define P4_INT_ST           0x70
++
++#define P4_TARGET0_ENABLE   BIT(24)
++#define P4_PERIOD_MODE      BIT(30)
++#define P4_UNIT_SELECT      BIT(31)
++#define P4_ALARM0           BIT(0)
++
++#define P4_PERIOD_MASK      0x03ffffffU
++#define P4_HIGH_MASK        0x000fffffU
++#define P4_COUNTER_MASK     ((1ULL << 52) - 1)
++
++#define P4_MIN_DELTA        160UL
++#define P4_MAX_DELTA        0xffffffffUL
++
++static inline void __iomem *p4_reg(unsigned int offset)
++{
++    return (void __iomem *)(P4_TIMER_BASE + offset);
++}
++
++static inline u32 p4_read(unsigned int offset)
++{
++    return readl(p4_reg(offset));
++}
++
++static inline void p4_write(unsigned int offset, u32 value)
++{
++    writel(value, p4_reg(offset));
++}
++
++static inline void p4_fence(void)
++{
++    asm volatile("fence iorw, iorw" ::: "memory");
++}
++
++static void p4_ack(void)
++{
++    p4_write(P4_INT_CLR, P4_ALARM0);
++    p4_fence();
++    p4_read(P4_INT_RAW);
++}
++
++static void p4_stop(void)
++{
++    p4_write(P4_CONF,
++             p4_read(P4_CONF) & ~P4_TARGET0_ENABLE);
++
++    p4_write(P4_INT_ENA,
++             p4_read(P4_INT_ENA) & ~P4_ALARM0);
++
++    p4_fence();
++    p4_ack();
++}
++
++static void p4_start(void)
++{
++    p4_write(P4_INT_ENA,
++             p4_read(P4_INT_ENA) | P4_ALARM0);
++
++    p4_write(P4_CONF,
++             p4_read(P4_CONF) | P4_TARGET0_ENABLE);
++
++    p4_fence();
++}
++
++static int p4_event_shutdown(struct clock_event_device *evt)
++{
++    p4_stop();
++
++    return 0;
++}
++
++static int p4_event_periodic(struct clock_event_device *evt)
++{
++    u32 period = DIV_ROUND_CLOSEST(ESP32P4_SYSTIMER_FREQ, HZ);
++
++    if (!period || period > P4_PERIOD_MASK)
++        return -EINVAL;
++
++    p4_stop();
++
++    /* UNIT0, periodic mode, period in hardware cycles. */
++    p4_write(P4_TARGET0_CONF,
++             P4_PERIOD_MODE | period);
++
++    p4_write(P4_COMP0_LOAD, 1);
++
++    p4_fence();
++    p4_ack();
++    p4_start();
++
++    return 0;
++}
++
++static int p4_event_oneshot(struct clock_event_device *evt)
++{
++    p4_stop();
++
++    /* UNIT0, absolute comparator mode. */
++    p4_write(P4_TARGET0_CONF, 0);
++
++    p4_fence();
++
++    return 0;
++}
++
++static int p4_event_next(unsigned long delta,
++                         struct clock_event_device *evt)
++{
++    u64 now;
++    u64 target;
++    u64 remaining;
++
++    if (delta < P4_MIN_DELTA || delta > P4_MAX_DELTA)
++        return -ETIME;
++
++    p4_stop();
++
++    now = esp32p4_systimer_read();
++    target = (now + delta) & P4_COUNTER_MASK;
++
++    p4_write(P4_TARGET0_CONF, 0);
++
++    p4_write(P4_TARGET0_HI,
++             (u32)(target >> 32) & P4_HIGH_MASK);
++
++    p4_write(P4_TARGET0_LO, (u32)target);
++
++    p4_write(P4_COMP0_LOAD, 1);
++
++    p4_fence();
++    p4_ack();
++
++    now = esp32p4_systimer_read();
++    remaining = (target - now) & P4_COUNTER_MASK;
++
++    if (!remaining || remaining > delta)
++        return -ETIME;
++
++    p4_start();
++
++    now = esp32p4_systimer_read();
++    remaining = (target - now) & P4_COUNTER_MASK;
++
++    if (!remaining || remaining > delta) {
++        p4_stop();
++        return -ETIME;
++    }
++
++    return 0;
++}
++
++static irqreturn_t p4_event_interrupt(int irq, void *dev_id)
++{
++    struct clock_event_device *evt = dev_id;
++
++    if (!(p4_read(P4_INT_ST) & P4_ALARM0))
++        return IRQ_NONE;
++
++    if (clockevent_state_oneshot(evt))
++        p4_stop();
++    else
++        p4_ack();
++
++    evt->event_handler(evt);
++
++    return IRQ_HANDLED;
++}
++
++static struct clock_event_device p4_clockevent = {
++    .name               = "esp32p4-clockevent",
++    .rating             = 300,
++    .features           = CLOCK_EVT_FEAT_PERIODIC |
++                          CLOCK_EVT_FEAT_ONESHOT,
++    .set_state_shutdown = p4_event_shutdown,
++    .set_state_periodic = p4_event_periodic,
++    .set_state_oneshot  = p4_event_oneshot,
++    .set_state_oneshot_stopped = p4_event_shutdown,
++    .set_next_event     = p4_event_next,
++    .tick_resume        = p4_event_shutdown,
++};
++
++int __init esp32p4_clockevent_init(struct device_node *np);
++
++int __init esp32p4_clockevent_init(struct device_node *np)
++{
++    unsigned int irq;
++    u32 previous_route;
++    int ret;
++
++    p4_stop();
++
++    irq = irq_of_parse_and_map(np, 0);
++
++    if (!irq) {
++        pr_err("Unable to map timer IRQ\n");
++        return -EINVAL;
++    }
++
++    ret = esp32p4_intmatrix_route(
++        ESP32P4_INT_SOURCE_SYSTIMER0,
++        ESP32P4_HWIRQ_SYSTIMER0,
++        &previous_route);
++
++    if (ret)
++        goto err_mapping;
++
++    p4_clockevent.irq = irq;
++    p4_clockevent.cpumask = cpumask_of(0);
++
++    ret = request_irq(irq, p4_event_interrupt,
++                      IRQF_TIMER | IRQF_TRIGGER_HIGH,
++                      "esp32p4-systimer",
++                      &p4_clockevent);
++
++    if (ret) {
++        pr_err("request_irq failed: %d\n", ret);
++        goto err_route;
++    }
++
++    pr_info("Linux IRQ: %u, hardware IRQ: %u\n",
++            irq, ESP32P4_HWIRQ_SYSTIMER0);
++
++    clockevents_config_and_register(
++        &p4_clockevent,
++        ESP32P4_SYSTIMER_FREQ,
++        P4_MIN_DELTA,
++        P4_MAX_DELTA);
++
++    pr_info("Native clockevent registered successfully\n");
++    pr_info("Kernel tick: %u Hz\n", HZ);
++
++    return 0;
++
++err_route:
++    if (esp32p4_intmatrix_restore(
++            ESP32P4_INT_SOURCE_SYSTIMER0,
++            previous_route))
++        pr_err("Unable to restore interrupt routing\n");
++
++err_mapping:
++    irq_dispose_mapping(irq);
++
++    return ret;
++}
+diff --git a/drivers/clocksource/timer-esp32p4.c b/drivers/clocksource/timer-esp32p4.c
+new file mode 100644
+index 000000000..179cfe0cc
+--- /dev/null
++++ b/drivers/clocksource/timer-esp32p4.c
+@@ -0,0 +1,114 @@
++// SPDX-License-Identifier: GPL-2.0-only
++
++#define pr_fmt(fmt) "esp32p4-systimer: " fmt
++
++#include <linux/init.h>
++#include <linux/clocksource.h>
++#include <linux/sched_clock.h>
++#include <linux/of.h>
++#include <linux/of_address.h>
++#include <linux/io.h>
++#include <linux/errno.h>
++
++#include <asm/esp32p4_timer.h>
++
++int __init esp32p4_clockevent_init(struct device_node *np);
++
++#define P4_SYSTIMER_BASE  0x500e2000UL
++#define P4_SYSTIMER_SIZE  0x1000UL
++
++static u64 esp32p4_clocksource_read(struct clocksource *cs)
++{
++    return esp32p4_systimer_read();
++}
++
++static struct clocksource esp32p4_clocksource = {
++    .name   = "esp32p4-systimer",
++    .rating = 300,
++    .read   = esp32p4_clocksource_read,
++    .mask   = CLOCKSOURCE_MASK(ESP32P4_SYSTIMER_BITS),
++    .flags  = CLOCK_SOURCE_IS_CONTINUOUS,
++};
++
++static int __init esp32p4_timer_init(struct device_node *np)
++{
++    struct resource res;
++    u32 frequency;
++    u64 first;
++    u64 second;
++    unsigned int i;
++    int ret;
++
++    ret = of_address_to_resource(np, 0, &res);
++    if (ret)
++        return ret;
++
++    if (res.start != P4_SYSTIMER_BASE ||
++        resource_size(&res) < P4_SYSTIMER_SIZE) {
++        pr_err("Invalid MMIO resource\n");
++        return -EINVAL;
++    }
++
++    ret = of_property_read_u32(np, "clock-frequency",
++                               &frequency);
++    if (ret)
++        return ret;
++
++    if (frequency != ESP32P4_SYSTIMER_FREQ) {
++        pr_err("Unsupported frequency: %u Hz\n",
++               frequency);
++        return -EINVAL;
++    }
++
++    first = esp32p4_systimer_read();
++
++    for (i = 0; i < 1000; i++) {
++        second = esp32p4_systimer_read();
++
++        if (second != first)
++            break;
++    }
++
++    if (i == 1000) {
++        pr_err("Hardware counter is not advancing\n");
++        return -EIO;
++    }
++
++    pr_info("MMIO base: %pa\n", &res.start);
++    pr_info("Frequency: %u Hz\n", frequency);
++    pr_info("Counter width: %u bits\n",
++            ESP32P4_SYSTIMER_BITS);
++
++    pr_info("Counter first:  0x%013llx\n",
++            (unsigned long long)first);
++
++    pr_info("Counter second: 0x%013llx\n",
++            (unsigned long long)second);
++
++    ret = clocksource_register_hz(&esp32p4_clocksource,
++                                  frequency);
++    if (ret) {
++        pr_err("Clocksource registration failed: %d\n",
++               ret);
++        return ret;
++    }
++
++    sched_clock_register(esp32p4_systimer_read,
++                         ESP32P4_SYSTIMER_BITS,
++                         frequency);
++
++    pr_info("Native sched_clock registered successfully\n");
++    pr_info("Native clocksource registered successfully\n");
++
++    ret = esp32p4_clockevent_init(np);
++    if (ret) {
++        pr_err("Clockevent initialization failed: %d\n", ret);
++        return ret;
++    }
++
++    return 0;
++}
++
++TIMER_OF_DECLARE(esp32p4_systimer,
++                 "espressif,esp32p4-systimer",
++                 esp32p4_timer_init);
+diff --git a/drivers/irqchip/Kconfig b/drivers/irqchip/Kconfig
+index a61c6dc63..e93261940 100644
+--- a/drivers/irqchip/Kconfig
++++ b/drivers/irqchip/Kconfig
+@@ -610,6 +610,28 @@ config TI_PRUSS_INTC
+ 	  The PRUSS INTC enables various interrupts to be routed to multiple
+ 	  different processors within the SoC.
+ 
++config ESP32P4_CLIC
++	bool "Espressif ESP32-P4 CLIC interrupt controller"
++	depends on ARCH_ESP32P4
++	select IRQ_DOMAIN
++	default y
++	help
++	  Enable native support for the Core Local Interrupt
++	  Controller integrated in the Espressif ESP32-P4 SoC.
++
++	  Supports RV32 machine-mode NOMMU operation.
++
++config ESP32P4_CLIC_SELFTEST
++	bool "ESP32-P4 CLIC early interrupt self-test"
++	depends on ESP32P4_CLIC
++	default n
++	help
++	  Perform an early hardware interrupt delivery test using
++	  an ESP32-P4 software interrupt source.
++
++	  This option is intended for platform bring-up and
++	  debugging only.
++
+ config RISCV_INTC
+ 	bool
+ 	depends on RISCV
+diff --git a/drivers/irqchip/Makefile b/drivers/irqchip/Makefile
+index 3de083f54..a90985e80 100644
+--- a/drivers/irqchip/Makefile
++++ b/drivers/irqchip/Makefile
+@@ -107,6 +107,7 @@ obj-$(CONFIG_RISCV_APLIC)		+= irq-riscv-aplic-main.o irq-riscv-aplic-direct.o
+ obj-$(CONFIG_RISCV_APLIC_MSI)		+= irq-riscv-aplic-msi.o
+ obj-$(CONFIG_RISCV_IMSIC)		+= irq-riscv-imsic-state.o irq-riscv-imsic-early.o irq-riscv-imsic-platform.o
+ obj-$(CONFIG_RISCV_RPMI_SYSMSI)		+= irq-riscv-rpmi-sysmsi.o
++obj-$(CONFIG_ESP32P4_CLIC) 		+= irq-esp32p4-clic.o
+ obj-$(CONFIG_SIFIVE_PLIC)		+= irq-sifive-plic.o
+ obj-$(CONFIG_STARFIVE_JH8100_INTC)	+= irq-starfive-jh8100-intc.o
+ obj-$(CONFIG_ACLINT_SSWI)		+= irq-aclint-sswi.o
+diff --git a/drivers/irqchip/irq-esp32p4-clic.c b/drivers/irqchip/irq-esp32p4-clic.c
+new file mode 100644
+index 000000000..ceebd1882
+--- /dev/null
++++ b/drivers/irqchip/irq-esp32p4-clic.c
+@@ -0,0 +1,644 @@
++
++/* SPDX-License-Identifier: GPL-2.0-only */
++
++/*
++ * P4Linux - Native ESP32-P4 CLIC interrupt controller
++ *
++ * Initial implementation for RV32 NOMMU, M-mode,
++ * single-core Linux.
++ */
++
++#define pr_fmt(fmt) "esp32p4-clic: " fmt
++
++#include <linux/init.h>
++#include <linux/io.h>
++#include <linux/irq.h>
++#include <linux/irqchip.h>
++#include <linux/irqdomain.h>
++#include <linux/interrupt.h>
++#include <linux/of.h>
++#include <linux/of_address.h>
++#include <linux/bits.h>
++#include <asm/irq_regs.h>
++#include <linux/compiler.h>
++
++#include <asm/processor.h>
++#include <asm/csr.h>
++#include <asm/irq.h>
++#include <asm/ptrace.h>
++
++/* CLIC global registers */
++
++#define P4_CLIC_CONFIG          0x0000
++#define P4_CLIC_INFO            0x0004
++#define P4_CLIC_THRESHOLD       0x0008
++
++/* CLIC hardware configuration */
++
++#define P4_CLIC_NR_IRQS         48
++#define P4_CLIC_EXT_OFFSET      16
++#define P4_CLIC_NLBITS          3
++
++#define P4_CLIC_INFO_IRQ_MASK   0x1fff
++#define P4_CLIC_INFO_CTL_SHIFT  21
++#define P4_CLIC_INFO_CTL_MASK   0xf
++
++#define P4_CLIC_NLBITS_SHIFT    1
++#define P4_CLIC_NLBITS_MASK     (0xf << 1)
++
++/* Individual interrupt registers */
++
++#define P4_CLIC_IP(n)           (0x1000 + ((n) * 4))
++#define P4_CLIC_IE(n)           (0x1001 + ((n) * 4))
++#define P4_CLIC_ATTR(n)         (0x1002 + ((n) * 4))
++#define P4_CLIC_CTL(n)          (0x1003 + ((n) * 4))
++
++/* Interrupt attributes */
++
++#define P4_CLIC_ATTR_SHV        BIT(0)
++#define P4_CLIC_ATTR_TRIG_MASK  (3 << 1)
++
++/* Interrupt priority */
++
++#define P4_CLIC_PRIORITY        3
++#define P4_CLIC_PRIORITY_SHIFT  5
++
++#define P4_CLIC_LEVEL(n) \
++    ((((n) & 7) << P4_CLIC_PRIORITY_SHIFT) | 0x1f)
++
++static void __iomem *clic_base;
++static struct irq_domain *clic_domain;
++
++static inline void esp32p4_clic_fence(void)
++{
++    asm volatile("fence iorw, iorw" ::: "memory");
++}
++
++static void esp32p4_clic_mask(struct irq_data *d)
++{
++    writeb(0, clic_base + P4_CLIC_IE(d->hwirq));
++    esp32p4_clic_fence();
++}
++
++static void esp32p4_clic_unmask(struct irq_data *d)
++{
++    writeb(1, clic_base + P4_CLIC_IE(d->hwirq));
++    esp32p4_clic_fence();
++}
++
++static int esp32p4_clic_set_type(struct irq_data *d,
++                                unsigned int type)
++{
++    u8 attr;
++
++    if (type != IRQ_TYPE_NONE &&
++        type != IRQ_TYPE_LEVEL_HIGH)
++        return -EINVAL;
++
++    attr = readb(clic_base + P4_CLIC_ATTR(d->hwirq));
++
++    attr &= ~P4_CLIC_ATTR_TRIG_MASK;
++    attr |= P4_CLIC_ATTR_SHV;
++
++    writeb(attr, clic_base + P4_CLIC_ATTR(d->hwirq));
++
++    esp32p4_clic_fence();
++
++    return 0;
++}
++
++static struct irq_chip esp32p4_clic_chip = {
++    .name         = "ESP32-P4 CLIC",
++    .irq_mask     = esp32p4_clic_mask,
++    .irq_unmask   = esp32p4_clic_unmask,
++    .irq_set_type = esp32p4_clic_set_type,
++};
++
++static int esp32p4_clic_domain_map(struct irq_domain *domain,
++                                  unsigned int virq,
++                                  irq_hw_number_t hwirq)
++{
++    u8 attr;
++
++    if (hwirq < P4_CLIC_EXT_OFFSET ||
++        hwirq >= P4_CLIC_NR_IRQS)
++        return -EINVAL;
++
++    writeb(0, clic_base + P4_CLIC_IE(hwirq));
++
++    attr = readb(clic_base + P4_CLIC_ATTR(hwirq));
++    attr &= ~P4_CLIC_ATTR_TRIG_MASK;
++    attr |= P4_CLIC_ATTR_SHV;
++
++    writeb(attr, clic_base + P4_CLIC_ATTR(hwirq));
++
++    writeb(P4_CLIC_LEVEL(P4_CLIC_PRIORITY),
++           clic_base + P4_CLIC_CTL(hwirq));
++
++    esp32p4_clic_fence();
++
++    irq_domain_set_info(domain, virq, hwirq,
++                        &esp32p4_clic_chip, NULL,
++                        handle_level_irq, NULL, NULL);
++
++    irq_set_noprobe(virq);
++
++    return 0;
++}
++
++static const struct irq_domain_ops esp32p4_clic_domain_ops = {
++    .map   = esp32p4_clic_domain_map,
++    .xlate = irq_domain_xlate_onecell,
++};
++
++#ifdef CONFIG_ESP32P4_CLIC_SELFTEST
++static bool clic_early_test_active;
++
++static bool esp32p4_clic_early_test_irq(struct pt_regs *regs,
++				      unsigned long hwirq);
++#endif
++
++static void esp32p4_clic_handle_irq(struct pt_regs *regs)
++{
++    unsigned long hwirq;
++    int ret;
++
++    hwirq = regs->cause & CLIC_MCAUSE_CODE;
++
++    if (unlikely(hwirq >= P4_CLIC_NR_IRQS)) {
++        pr_err_ratelimited("Invalid hardware IRQ: %lu\n",
++                           hwirq);
++        return;
++    }
++
++#ifdef CONFIG_ESP32P4_CLIC_SELFTEST
++	if (READ_ONCE(clic_early_test_active) &&
++	    esp32p4_clic_early_test_irq(regs, hwirq))
++	    return;
++#endif
++
++    ret = generic_handle_domain_irq(clic_domain, hwirq);
++
++    if (unlikely(ret)) {
++        /*
++         * Prevent an unmapped level interrupt from
++         * repeatedly entering the kernel.
++         */
++        writeb(0, clic_base + P4_CLIC_IE(hwirq));
++        esp32p4_clic_fence();
++
++        pr_warn_ratelimited("Unmapped hardware IRQ: %lu\n",
++                            hwirq);
++    }
++}
++
++static struct fwnode_handle *esp32p4_clic_hwnode(void)
++{
++    return clic_domain->fwnode;
++}
++
++static int __init esp32p4_clic_init(struct device_node *node,
++                                   struct device_node *parent)
++{
++    u32 info;
++    u32 config;
++    u32 threshold;
++    unsigned int nr_irqs;
++    unsigned int ctl_bits;
++    unsigned int i;
++    int ret;
++
++    if (parent)
++        return -EINVAL;
++
++    clic_base = of_iomap(node, 0);
++
++    if (!clic_base) {
++        pr_err("Unable to map CLIC registers\n");
++        return -ENOMEM;
++    }
++
++    info = readl(clic_base + P4_CLIC_INFO);
++
++    nr_irqs = info & P4_CLIC_INFO_IRQ_MASK;
++
++    ctl_bits = (info >> P4_CLIC_INFO_CTL_SHIFT) &
++               P4_CLIC_INFO_CTL_MASK;
++
++    pr_info("INFO=0x%08x, IRQs=%u, control bits=%u\n",
++            info, nr_irqs, ctl_bits);
++
++    if (nr_irqs != P4_CLIC_NR_IRQS ||
++        ctl_bits != P4_CLIC_NLBITS) {
++        pr_err("Unexpected hardware configuration\n");
++        ret = -ENODEV;
++        goto err_unmap;
++    }
++
++    /* Disable all interrupt lines. */
++
++    for (i = 0; i < P4_CLIC_NR_IRQS; i++)
++        writeb(0, clic_base + P4_CLIC_IE(i));
++
++    esp32p4_clic_fence();
++
++    /* Configure three interrupt level bits. */
++
++    config = readl(clic_base + P4_CLIC_CONFIG);
++
++    config &= ~P4_CLIC_NLBITS_MASK;
++    config |= P4_CLIC_NLBITS << P4_CLIC_NLBITS_SHIFT;
++
++    writel(config, clic_base + P4_CLIC_CONFIG);
++
++    esp32p4_clic_fence();
++
++    config = readl(clic_base + P4_CLIC_CONFIG);
++
++    if ((config & P4_CLIC_NLBITS_MASK) !=
++        (P4_CLIC_NLBITS << P4_CLIC_NLBITS_SHIFT)) {
++        pr_err("NLBITS configuration failed\n");
++        ret = -EIO;
++        goto err_unmap;
++    }
++
++    /* Set minimum interrupt threshold. */
++
++    threshold = readl(clic_base + P4_CLIC_THRESHOLD);
++
++    threshold &= 0x00ffffff;
++    threshold |= (u32)P4_CLIC_LEVEL(0) << 24;
++
++    writel(threshold, clic_base + P4_CLIC_THRESHOLD);
++
++    esp32p4_clic_fence();
++
++    threshold = readl(clic_base + P4_CLIC_THRESHOLD);
++
++    pr_info("CONFIG=0x%08x THRESHOLD=0x%08x\n",
++            config, threshold);
++
++    /* Register the linear hardware interrupt domain. */
++
++    clic_domain = irq_domain_add_linear(
++        node,
++        P4_CLIC_NR_IRQS,
++        &esp32p4_clic_domain_ops,
++        NULL
++    );
++
++    if (!clic_domain) {
++        pr_err("Unable to create IRQ domain\n");
++        ret = -ENOMEM;
++        goto err_unmap;
++    }
++
++    ret = set_handle_irq(esp32p4_clic_handle_irq);
++
++    if (ret) {
++        pr_err("Unable to install IRQ handler: %d\n", ret);
++        goto err_domain;
++    }
++
++    riscv_set_intc_hwnode_fn(esp32p4_clic_hwnode);
++
++    pr_info("MTVEC=0x%08lx MTVT=0x%08lx\n",
++            csr_read(CSR_TVEC),
++            csr_read(CSR_CLIC_MTVT));
++
++    pr_info("Native CLIC initialized successfully\n");
++
++    return 0;
++
++err_domain:
++    irq_domain_remove(clic_domain);
++    clic_domain = NULL;
++
++err_unmap:
++    iounmap(clic_base);
++    clic_base = NULL;
++
++    return ret;
++}
++
++IRQCHIP_DECLARE(esp32p4_clic,
++                "espressif,esp32p4-clic",
++                esp32p4_clic_init);
++
++
++#ifdef CONFIG_ESP32P4_CLIC_SELFTEST
++
++#define P4_TEST_HWIRQ           26
++#define P4_TEST_SOURCE          79
++
++#define P4_TEST_MATRIX_BASE     0x500d6000UL
++#define P4_TEST_MATRIX_SIZE     0x800
++
++#define P4_TEST_SWINT_ADDR      0x500e5010UL
++#define P4_TEST_ROUTE_MASK      0x3f
++
++#define P4_TEST_TIMEOUT         1000000U
++
++#define P4_TEST_MATRIX_SOURCES  128U
++
++struct esp32p4_clic_test_context {
++	void __iomem *swint;
++	unsigned int count;
++	unsigned long cause;
++	unsigned long raw_cause;
++	unsigned long mil;
++	unsigned int pending;
++};
++
++static struct esp32p4_clic_test_context clic_test;
++
++void __init esp32p4_clic_selftest(void);
++
++static irqreturn_t esp32p4_clic_test_handler(int irq,
++					   void *dev_id)
++{
++	struct esp32p4_clic_test_context *ctx = dev_id;
++	struct pt_regs *regs = get_irq_regs();
++
++	/* Deassert the level interrupt at its source. */
++
++	writel(0, ctx->swint);
++	esp32p4_clic_fence();
++
++	/* Force completion of the peripheral write. */
++
++	readl(ctx->swint);
++
++	ctx->pending = readb(clic_base +
++			     P4_CLIC_IP(P4_TEST_HWIRQ));
++
++	if (regs) {
++		ctx->cause = regs->cause;
++		ctx->raw_cause = regs->clic_mcause;
++	}
++
++	ctx->mil = (csr_read(CSR_CLIC_MINTSTATUS) >> 24)
++		   & 0xff;
++
++	WRITE_ONCE(ctx->count, ctx->count + 1);
++
++	return IRQ_HANDLED;
++}
++
++static bool esp32p4_clic_early_test_irq(struct pt_regs *regs,
++				      unsigned long hwirq)
++{
++	if (hwirq != P4_TEST_HWIRQ)
++		return false;
++
++	/* Mask the single-shot test interrupt. */
++
++	writeb(0, clic_base + P4_CLIC_IE(hwirq));
++	esp32p4_clic_fence();
++
++	/* Reuse the existing test ISR. */
++
++	esp32p4_clic_test_handler(0, &clic_test);
++
++	return true;
++}
++
++
++void __init esp32p4_clic_selftest(void)
++{
++	void __iomem *matrix;
++	void __iomem *route;
++	unsigned int i;
++	unsigned long flags;
++	unsigned long mil_before;
++	unsigned long mil_after;
++	u32 old_route;
++	u32 new_route;
++	u32 source_state;
++	u8 old_attr;
++	u8 old_ctl;
++	u8 attr;
++	u8 pending;
++
++	pr_info("[SELFTEST] Starting early CLIC hardware test\n");
++
++	if (!clic_base || !clic_domain) {
++		pr_err("[SELFTEST] CLIC unavailable\n");
++		return;
++	}
++
++	if (irqs_disabled()) {
++		pr_err("[SELFTEST] Global interrupts disabled\n");
++		return;
++	}
++
++	matrix = ioremap(P4_TEST_MATRIX_BASE,
++			 P4_TEST_MATRIX_SIZE);
++
++	if (!matrix)
++		return;
++
++	clic_test.swint = ioremap(P4_TEST_SWINT_ADDR, 4);
++
++	if (!clic_test.swint)
++		goto out_matrix;
++
++	route = matrix + P4_TEST_SOURCE * sizeof(u32);
++	old_route = readl(route);
++
++	/* Check exclusive routing. */
++
++	for (i = 0; i < P4_TEST_MATRIX_SOURCES; i++) {
++		u32 mapping;
++
++		if (i == P4_TEST_SOURCE)
++			continue;
++
++		mapping = readl(matrix + i * sizeof(u32));
++
++		if ((mapping & P4_TEST_ROUTE_MASK) ==
++		    P4_TEST_HWIRQ) {
++			pr_err("[SELFTEST] IRQ collision: source %u\n",
++			       i);
++			goto out_swint;
++		}
++	}
++
++	pr_info("[SELFTEST-01] Matrix collision check PASS\n");
++
++	local_irq_save(flags);
++
++	if (readb(clic_base + P4_CLIC_IE(P4_TEST_HWIRQ)) & 1) {
++		local_irq_restore(flags);
++		pr_err("[SELFTEST] IRQ already enabled\n");
++		goto out_swint;
++	}
++
++	old_attr = readb(clic_base +
++			 P4_CLIC_ATTR(P4_TEST_HWIRQ));
++
++	old_ctl = readb(clic_base +
++			P4_CLIC_CTL(P4_TEST_HWIRQ));
++
++	/* Clear software interrupt source. */
++
++	writel(0, clic_test.swint);
++	esp32p4_clic_fence();
++	readl(clic_test.swint);
++
++	WRITE_ONCE(clic_test.count, 0);
++
++	clic_test.cause = 0;
++	clic_test.raw_cause = 0;
++	clic_test.mil = 0;
++	clic_test.pending = 0;
++
++	/* Route source 79 to CLIC IRQ 26. */
++
++	new_route = (old_route & ~P4_TEST_ROUTE_MASK) |
++		    P4_TEST_HWIRQ;
++
++	writel(new_route, route);
++	esp32p4_clic_fence();
++
++	if ((readl(route) & P4_TEST_ROUTE_MASK) !=
++	    P4_TEST_HWIRQ) {
++		pr_err("[SELFTEST] Routing failed\n");
++		goto restore_hw;
++	}
++
++	/* Level-high, hardware-vectored interrupt. */
++
++	attr = old_attr;
++	attr &= ~P4_CLIC_ATTR_TRIG_MASK;
++	attr |= P4_CLIC_ATTR_SHV;
++
++	writeb(attr, clic_base +
++	       P4_CLIC_ATTR(P4_TEST_HWIRQ));
++
++	writeb(P4_CLIC_LEVEL(P4_CLIC_PRIORITY),
++	       clic_base + P4_CLIC_CTL(P4_TEST_HWIRQ));
++
++	esp32p4_clic_fence();
++
++	pr_info("[SELFTEST-02] Matrix and CLIC configured\n");
++
++	mil_before = (csr_read(CSR_CLIC_MINTSTATUS) >> 24)
++		     & 0xff;
++
++	WRITE_ONCE(clic_early_test_active, true);
++
++	writeb(1, clic_base + P4_CLIC_IE(P4_TEST_HWIRQ));
++	esp32p4_clic_fence();
++
++	/* Trigger while global interrupts remain disabled. */
++
++	writel(1, clic_test.swint);
++	esp32p4_clic_fence();
++
++	for (i = 0; i < P4_TEST_TIMEOUT; i++) {
++		if (readb(clic_base +
++			  P4_CLIC_IP(P4_TEST_HWIRQ)) & 1)
++			break;
++
++		cpu_relax();
++	}
++
++	if (i == P4_TEST_TIMEOUT) {
++		pr_err("[SELFTEST] Pending IRQ timeout\n");
++		goto restore_hw;
++	}
++
++	pr_info("[SELFTEST-03] Hardware IRQ pending\n");
++	pr_info("[SELFTEST-04] Enabling interrupt delivery\n");
++
++	local_irq_enable();
++
++	for (i = 0; i < P4_TEST_TIMEOUT; i++) {
++		if (READ_ONCE(clic_test.count))
++			break;
++
++		cpu_relax();
++	}
++
++	local_irq_disable();
++
++	mil_after = (csr_read(CSR_CLIC_MINTSTATUS) >> 24)
++		    & 0xff;
++
++	source_state = readl(clic_test.swint);
++
++	/* Allow the deasserted level to propagate. */
++
++	for (i = 0; i < P4_TEST_TIMEOUT; i++) {
++		if (!(readb(clic_base +
++			    P4_CLIC_IP(P4_TEST_HWIRQ)) & 1))
++			break;
++
++		cpu_relax();
++	}
++
++	pending = readb(clic_base +
++			P4_CLIC_IP(P4_TEST_HWIRQ));
++
++	pr_info("[SELFTEST-05] Interrupt count: %u\n",
++		READ_ONCE(clic_test.count));
++
++	pr_info("[SELFTEST-06] Cause: 0x%08lx\n",
++		clic_test.cause);
++
++	pr_info("[SELFTEST-06] Raw cause: 0x%08lx\n",
++		clic_test.raw_cause);
++
++	pr_info("[SELFTEST-07] MIL before=%02lx ISR=%02lx after=%02lx\n",
++		mil_before, clic_test.mil, mil_after);
++
++	pr_info("[SELFTEST-08] Source=%08x Pending=%02x\n",
++		source_state, pending);
++
++	if (READ_ONCE(clic_test.count) == 1 &&
++	    clic_test.cause == (0x80000000UL | P4_TEST_HWIRQ) &&
++	    (clic_test.raw_cause & 0x80000fffUL) ==
++		    (0x80000000UL | P4_TEST_HWIRQ) &&
++	    clic_test.mil == P4_CLIC_LEVEL(P4_CLIC_PRIORITY) &&
++	    mil_before == mil_after &&
++	    !(source_state & 1) &&
++	    !(pending & 1)) {
++		pr_info("[SELFTEST] EARLY HARDWARE IRQ SUCCESS\n");
++	} else {
++		pr_err("[SELFTEST] EARLY HARDWARE IRQ FAILED\n");
++	}
++
++restore_hw:
++	writeb(0, clic_base + P4_CLIC_IE(P4_TEST_HWIRQ));
++
++	writel(0, clic_test.swint);
++	esp32p4_clic_fence();
++	readl(clic_test.swint);
++
++	WRITE_ONCE(clic_early_test_active, false);
++
++	writeb(old_attr, clic_base +
++	       P4_CLIC_ATTR(P4_TEST_HWIRQ));
++
++	writeb(old_ctl, clic_base +
++	       P4_CLIC_CTL(P4_TEST_HWIRQ));
++
++	writel(old_route, route);
++	esp32p4_clic_fence();
++	readl(route);
++
++	local_irq_restore(flags);
++
++out_swint:
++	iounmap(clic_test.swint);
++	clic_test.swint = NULL;
++
++out_matrix:
++	iounmap(matrix);
++
++	pr_info("[SELFTEST] Hardware state restored\n");
++}
++
++#endif /* CONFIG_ESP32P4_CLIC_SELFTEST */
++
+diff --git a/drivers/tty/serial/Kconfig b/drivers/tty/serial/Kconfig
+index 282116765..326f4e4fb 100644
+--- a/drivers/tty/serial/Kconfig
++++ b/drivers/tty/serial/Kconfig
+@@ -1618,6 +1618,20 @@ config SERIAL_ESP32_ACM
+ 	  When earlycon option is enabled the following kernel command line
+ 	  snippet may be used:
+ 	    earlycon=esp32s3acm,mmio32,0x60038000
++config SERIAL_ESP32P4_EARLYCON
++	bool "Espressif ESP32-P4 early serial console"
++	depends on ARCH_ESP32P4
++	select SERIAL_CORE
++	select SERIAL_CORE_CONSOLE
++	select SERIAL_EARLYCON
++	default y
++	help
++	  Enable early serial console support for the
++	  Espressif ESP32-P4 RISC-V SoC.
++
++	  The UART must be initialized by the bootloader.
++	  This driver uses polling and does not require
++	  interrupts or timer services.
+ 
+ endmenu
+ 
+diff --git a/drivers/tty/serial/Makefile b/drivers/tty/serial/Makefile
+index a2ccbc508..506591d02 100644
+--- a/drivers/tty/serial/Makefile
++++ b/drivers/tty/serial/Makefile
+@@ -100,3 +100,5 @@ obj-$(CONFIG_SERIAL_MCTRL_GPIO)	+= serial_mctrl_gpio.o
+ 
+ obj-$(CONFIG_KGDB_SERIAL_CONSOLE) += kgdboc.o
+ obj-$(CONFIG_SERIAL_NUVOTON_MA35D1) += ma35d1_serial.o
++
++obj-$(CONFIG_SERIAL_ESP32P4_EARLYCON) += esp32p4_earlycon.o
+diff --git a/drivers/tty/serial/esp32p4_earlycon.c b/drivers/tty/serial/esp32p4_earlycon.c
+new file mode 100644
+index 000000000..29ea31d76
+--- /dev/null
++++ b/drivers/tty/serial/esp32p4_earlycon.c
+@@ -0,0 +1,77 @@
++
++/* SPDX-License-Identifier: GPL-2.0-only */
++
++/*
++ * ESP32-P4 early serial console.
++ *
++ * P4Linux project.
++ *
++ * The UART is assumed to have been configured
++ * by the bootloader before entering Linux.
++ */
++
++#include <linux/init.h>
++#include <linux/io.h>
++#include <linux/console.h>
++#include <linux/serial_core.h>
++
++#define P4_UART_FIFO_REG       0x00
++#define P4_UART_STATUS_REG     0x1c
++
++#define P4_UART_TXFIFO_SHIFT   16
++#define P4_UART_TXFIFO_MASK    0xff
++#define P4_UART_TXFIFO_LIMIT   127
++
++#define P4_UART_POLL_LIMIT     1000000U
++
++static void esp32p4_earlycon_putchar(
++	struct uart_port *port, unsigned char ch)
++{
++	unsigned int timeout = P4_UART_POLL_LIMIT;
++	u32 status;
++	u32 count;
++
++	while (timeout--) {
++		status = readl(port->membase +
++			       P4_UART_STATUS_REG);
++
++		count = (status >> P4_UART_TXFIFO_SHIFT) &
++			P4_UART_TXFIFO_MASK;
++
++		if (count < P4_UART_TXFIFO_LIMIT) {
++			writel((u32)ch, port->membase +
++			       P4_UART_FIFO_REG);
++			return;
++		}
++
++		cpu_relax();
++	}
++}
++
++static void esp32p4_earlycon_write(
++	struct console *con,
++	const char *s,
++	unsigned int count)
++{
++	struct earlycon_device *device = con->data;
++
++	uart_console_write(&device->port, s, count,
++			   esp32p4_earlycon_putchar);
++}
++
++static int __init esp32p4_earlycon_setup(
++	struct earlycon_device *device,
++	const char *options)
++{
++	if (!device->port.membase)
++		return -ENODEV;
++
++	device->con->write = esp32p4_earlycon_write;
++
++	return 0;
++}
++
++OF_EARLYCON_DECLARE(esp32p4uart,
++		    "esp,esp32p4-uart",
++		    esp32p4_earlycon_setup);
++
+diff --git a/init/main.c b/init/main.c
+index 07a311681..cc01ffbcd 100644
+--- a/init/main.c
++++ b/init/main.c
+@@ -906,6 +906,10 @@ static void __init early_numa_node_init(void)
+ #endif
+ }
+ 
++#ifdef CONFIG_ESP32P4_CLIC_SELFTEST
++extern void __init esp32p4_clic_selftest(void);
++#endif
++
+ asmlinkage __visible __init __no_sanitize_address __noreturn __no_stack_protector
+ void start_kernel(void)
+ {
+@@ -1038,6 +1042,10 @@ void start_kernel(void)
+ 	early_boot_irqs_disabled = false;
+ 	local_irq_enable();
+ 
++	#ifdef CONFIG_ESP32P4_CLIC_SELFTEST
++		esp32p4_clic_selftest();
++	#endif
++
+ 	kmem_cache_init_late();
+ 
+ 	/*
