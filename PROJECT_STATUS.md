@@ -30,9 +30,49 @@ Production watchdog, PMP and recorder policies and SMP remain outside the qualif
 
 ## Phase 5 resumption
 
-The [reconstructible Phase 5 baseline](patches/linux/esp32p4/README.md) captures both effective kernel profiles and the diagnostic patch series. The [IPC regression record](docs/validation/esp32p4/phase5-ipc-pipeline.md) tracks the historical failing pipeline and its controls. The stress case reproduced on both native profiles and passed on QEMU virt with the same BFLT initramfs. The sequential kernel-log workaround passed 100 repetitions on the restored one-shot image.
+**Session closeout, 2026-12-10.** Phase 5 remains active. The
+[retained trace diagnostic](docs/decisions/ADR-0018-ipc-retained-trace.md)
+adds an opt-in Linux Flight Recorder writer, an explicit one-shot RWDT
+deadline and a loader export over UART after reset. It reuses the
+DEBUG96 Timer Group 0 APB recovery during SDK clock calibration. Host
+utilities extract serial frames and decode committed events.
 
-The `p4linux-dev` checkout at `35b257738` has the same tracked diff and the same three untracked source hashes as the archived Phase 5 run. The archived physical capture and candidate manifests verified. The [clean periodic and one-shot builds](docs/validation/esp32p4/phase5-native-clean-build.md#results) passed compilation, ELF/P4IMG and DTB/initramfs verification. Both profiles preserve their earlier sizes and the selected CPU0 NOMMU configuration. The [physical regression](docs/validation/esp32p4/phase5-native-physical-regression.md) passed for both new images: three 30-second periodic windows near 250 IRQ/s and 120 consecutive one-shot sleeps with zero recorded hangs. One-shot remains installed with a verified Linux-entry loader and a responsive root prompt. Sustained Linux clockevent validation and the initial shell redirection stall remain open. The historical IPC pipeline stall remains a separate open issue.
+| Scope | Status at closeout |
+| --- | --- |
+| Candidate build and static checks | PASS for the diagnostic Linux and loader build, ELF/P4IMG/DTB checks and the 8192-byte LP RAM layout. The recorder ABI and 12 core host tests passed. |
+| Physical monitor and watchdog | PASS for the one-byte control, one idle RWDT expiry and the 64 KiB stall capture with the corrected loader. The earlier uncorrected run retained records but failed the one-reset criterion with `0x09` followed by `0x10`. |
+| Physical IPC | FAIL. The producer completed all 16 writes and entered exit with code zero. The last scheduler switch selected PID 37, with no pipe-read entry recorded. ROM saved PC `0x49603bd4` lies in PSRAM beyond the kernel image. Its process mapping and privilege mode remain unknown. |
+| QEMU | The previous virt control passed 100 pipelines with the same BFLT initramfs. The retained diagnostic profile is NOT TESTED in QEMU. |
+| Board restoration | The original `factory` and `linux` images were restored and both full partitions verified by digest. |
+
+The [validation record](docs/validation/esp32p4/phase5-ipc-retained-trace.md#corrected-on-board-capture)
+links the exact images and traces, including the 53 committed stall
+events. The capture leaves the cause open. Instrumentation timing,
+sustained clockevent behavior and the separate initial shell
+redirection stall remain open. The old DEBUG96 wrapper compiled in
+both configurations and its recovery-disabled stripped object
+matched the archive. A new autonomous DEBUG96 physical regression
+was not run. Earlier [periodic and one-shot results](docs/validation/esp32p4/phase5-native-physical-regression.md)
+remain scoped to their workloads. The [sequential kernel-log
+workaround](docs/validation/esp32p4/phase5-ipc-pipeline.md#sequential-kernel-log-workaround)
+completed 100 repetitions on the original one-shot image.
+
+**Next development step.** Extend the diagnostic kernel to retain
+the consumer PID and relocated BFLT text bounds in the flat loader,
+and the saved EPC and privilege status immediately before its first
+return to U-mode. Repeat the one-byte control and the 64 KiB
+reproducer. Require a trace that correlates the last transition and
+ROM saved PC with the exact BusyBox BFLT and `vmlinux`. A changed
+reproduction or a PC outside the recorded executable range remains
+inconclusive about the failing instruction.
+
+**Git handover.** The primary tree is `feature/esp32p4-busybox` at
+`84c7145` (`v0.21.0-rc.1`), with the diagnostic source and
+documentation changes awaiting review. The separate `p4linux-dev`
+tree remains at `35b257738` with its earlier local changes. The new
+kernel instrumentation is carried by an experimental patch in the
+primary tree. Proposed commit subject:
+`diag: retain native IPC stall traces across RWDT resets`.
 
 ## DEBUG95 cycle baseline
 

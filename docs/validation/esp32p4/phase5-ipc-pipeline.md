@@ -136,9 +136,9 @@ shell's wait path before scheduling:
 ```
 
 The parent wait frame still does not identify the failing execution
-context. A JTAG capture of the halted CPU and task stacks, referenced
-to the exact archived `vmlinux`, would distinguish a CPU-wide hold
-from a lost IRQ or a blocked pipeline with an unresponsive UART.
+context. The subsequent [retained capture](phase5-ipc-retained-trace.md#corrected-on-board-capture)
+uses LP RAM and RWDT and recovered the producer and scheduler events
+after the stall on the board without JTAG.
 
 In a fresh one-shot boot, individual transfers of 1, 256, 4096,
 8192, 16384 and 32768 bytes returned the expected byte count and

@@ -69,6 +69,20 @@ else()
 endif()
 
 
+option(P4_IPC_RETAINED_TRACE "Export the retained native IPC trace at boot" OFF)
+if(P4_IPC_RETAINED_TRACE)
+    if(NOT P4_LINUX_ENTER)
+        message(FATAL_ERROR "P4_IPC_RETAINED_TRACE requires P4_LINUX_ENTER")
+    endif()
+    target_sources(${COMPONENT_LIB} PRIVATE
+        "ipc_retained_trace.c"
+        "${P4_BSP_DIR}/../../lib/p4fr/p4fr_core.c"
+    )
+    target_include_directories(${COMPONENT_LIB} PRIVATE "${P4_BSP_DIR}/../../include")
+    target_compile_definitions(${COMPONENT_LIB} PRIVATE P4_IPC_RETAINED_TRACE=1)
+    target_link_libraries(${COMPONENT_LIB} INTERFACE "-Wl,--wrap=esp_clk_init")
+endif()
+
 # Atomic diagnostics are only available in diagnostic mode.
 if(NOT P4_LINUX_BOOT)
     target_sources(

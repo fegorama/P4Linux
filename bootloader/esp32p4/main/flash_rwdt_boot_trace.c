@@ -10,9 +10,7 @@
 #include "soc/rtc.h"
 
 #ifdef P4_FLASH_RWDT_APB_RECOVERY
-#include "hal/timer_ll.h"
-#include "soc/hp_sys_clkrst_reg.h"
-#include "soc/reset_reasons.h"
+#include "rwdt_apb_recovery.h"
 #endif
 
 bool __real_esp_psram_extram_test(void);
@@ -59,22 +57,12 @@ bool __wrap_esp_psram_extram_test(void)
 void __wrap_esp_clk_init(void)
 {
 #ifdef P4_FLASH_RWDT_APB_RECOVERY
-    uint32_t bus = p4_mmio_read32(HP_SYS_CLKRST_SOC_CLK_CTRL2_REG);
-    bool restore_gate =
-        !(bus & HP_SYS_CLKRST_REG_TIMERGRP0_APB_CLK_EN_M) &&
-        esp_rom_get_reset_reason(0) == RESET_REASON_CORE_RWDT;
+    bool restore_gate;
 #endif
 
     trace_boot_rwdt("clk-in");
 #ifdef P4_FLASH_RWDT_APB_RECOVERY
-    /*
-     * The HP reset can retain the APB gate set by the previous boot.
-     * CPU0 owns clock setup here. Restore the gate after calibration.
-     */
-    if (restore_gate) {
-        _timer_ll_enable_bus_clock(0, true);
-        p4_mmio_fence();
-    }
+    restore_gate = p4_rwdt_apb_recover();
 #endif
     traced_slow_source = false;
     cal_attempts = 0;
@@ -82,10 +70,7 @@ void __wrap_esp_clk_init(void)
     __real_esp_clk_init();
     tracing_clock_init = false;
 #ifdef P4_FLASH_RWDT_APB_RECOVERY
-    if (restore_gate) {
-        _timer_ll_enable_bus_clock(0, false);
-        p4_mmio_fence();
-    }
+    p4_rwdt_apb_restore(restore_gate);
 #endif
     trace_boot_rwdt("clk-out");
 }

@@ -1,6 +1,10 @@
 #include "p4_retention.h"
 #include "p4_flight_recorder.h"
 
+#ifdef P4_IPC_RETAINED_TRACE
+#include "ipc_retained_trace.h"
+#endif
+
 #ifdef P4_FLASH_RWDT_BOOT_TRACE
 void p4_flash_rwdt_trace_bsp_entry(void);
 #endif
@@ -127,6 +131,9 @@ static void IRAM_ATTR loader_disable_watchdog(void)
 
     wdt_hal_write_protect_disable(&rtc_wdt_ctx);
     wdt_hal_disable(&rtc_wdt_ctx);
+#ifdef P4_IPC_RETAINED_TRACE
+    wdt_hal_set_flashboot_en(&rtc_wdt_ctx, false);
+#endif
     wdt_hal_write_protect_enable(&rtc_wdt_ctx);
 
     esp_rom_printf("[WDT] RTC watchdog disabled\n");
@@ -482,7 +489,7 @@ void IRAM_ATTR start_cpu0(void)
         ::: "memory"
     );
 
-#if P4_RETENTION_TEST || P4_FLIGHT_RECORDER_TEST
+#if P4_RETENTION_TEST || P4_FLIGHT_RECORDER_TEST || defined(P4_IPC_RETAINED_TRACE)
     /*
      * DEBUG65: Capture ROM saved PC before loader initialization.
      * Read-only access; do not modify ROM-owned memory.
@@ -495,6 +502,10 @@ void IRAM_ATTR start_cpu0(void)
     p4_flash_rwdt_trace_bsp_entry();
 #endif
     loader_disable_watchdog();
+#ifdef P4_IPC_RETAINED_TRACE
+    if (!p4_ipc_export_retained(rom_saved_pc))
+        loader_fail("IPC recorder layout mismatch");
+#endif
     loader_banner();
     loader_cpu_info();
 

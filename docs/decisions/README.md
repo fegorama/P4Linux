@@ -51,6 +51,7 @@ The [project handover](../../PROJECT_STATUS.md) records DEBUG96 as the latest va
 | [ADR-0015](ADR-0015-production-userspace.md) | Select the production NOMMU userspace ABI and profile | proposed | not-tested |
 | [ADR-0016](ADR-0016-production-watchdog.md) | Define production watchdog and reset policy | proposed | not-tested |
 | [ADR-0017](ADR-0017-multicore-support.md) | Define the prerequisites for SMP | proposed | not-tested |
+| [ADR-0018](ADR-0018-ipc-retained-trace.md) | Recover native IPC traces from LP RAM after RWDT | accepted | pass |
 
 ## Owner review queue
 

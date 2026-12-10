@@ -72,7 +72,7 @@ Status is based on the [QEMU evidence](docs/validation/qemu/README.md), [physica
 ## Phase 5: Linux Kernel Integration
 
 - **Objective** — Connect ESP32-P4 boot, IRQ, time and memory support to Linux without regressing virt.
-- **Status** — Active. Historical physical periodic and one-shot clockevent qualification passed for its scoped workloads. Fresh build provenance and long-duration behavior are the next validation objectives. [Clockevent validation](docs/validation/esp32p4/phase5-linux-systimer.md)
+- **Status** — Active. Periodic and one-shot clockevent qualification passed for scoped hardware workloads. Retained tracing now captures the native IPC stall, which remains open. Next, record the consumer BFLT text bounds and first return-to-U-mode context. Sustained clockevent validation remains open. [Clockevent validation](docs/validation/esp32p4/phase5-linux-systimer.md) · [Retained IPC evidence](docs/validation/esp32p4/phase5-ipc-retained-trace.md)
 - **Prerequisites** — Validated bootstrap components and board-specific kernel configuration.
 - **Technical tasks** — Maintain DTS, machine entry, IRQ-domain routing, SYSTIMER and early console. Qualify periodic and one-shot behavior.
 - **Deliverables** — Native platform configuration and cumulative kernel changes supporting the v0.16–v0.20 milestones.
@@ -80,7 +80,7 @@ Status is based on the [QEMU evidence](docs/validation/qemu/README.md), [physica
 - **Validation requirements** — Verify binary and DTB, test Linux IRQs and event modes on hardware, and rerun QEMU.
 - **Dependencies** — Phases 2 and 4, P4IMG and Linux RISC-V platform drivers.
 - **Known risks** — Incremental builds, divergence between trees and unresolved Linux timer edge cases.
-- **Related ADRs** — [ADR-0002](docs/decisions/ADR-0002-linux-6-18-baseline.md), [ADR-0003](docs/decisions/ADR-0003-p4img-psram-handoff.md), [ADR-0004](docs/decisions/ADR-0004-native-clic.md), [ADR-0005](docs/decisions/ADR-0005-systimer-baseline.md)
+- **Related ADRs** — [ADR-0002](docs/decisions/ADR-0002-linux-6-18-baseline.md), [ADR-0003](docs/decisions/ADR-0003-p4img-psram-handoff.md), [ADR-0004](docs/decisions/ADR-0004-native-clic.md), [ADR-0005](docs/decisions/ADR-0005-systimer-baseline.md), [ADR-0018](docs/decisions/ADR-0018-ipc-retained-trace.md)
 
 ## Phase 6: First Native Linux Boot
 
