@@ -1,0 +1,900 @@
+diff --git a/arch/riscv/Kconfig b/arch/riscv/Kconfig
+index fadec20b8..23c733081 100644
+--- a/arch/riscv/Kconfig
++++ b/arch/riscv/Kconfig
+@@ -282,6 +282,23 @@ config RISCV_M_MODE
+ 	  Select this option if you want to run the kernel in M-mode,
+ 	  without the assistance of any other firmware.
+ 
++config RISCV_NOMMU_EXTABLE
++	bool
++	depends on !MMU
++	default y if ARCH_ESP32P4
++	help
++	  Enable exception table based recovery for RISC-V
++	  systems operating without an MMU.
++
++config RISCV_NOMMU_EXTABLE_SELFTEST
++	bool "RISC-V NOMMU exception table selftest"
++	depends on RISCV_NOMMU_EXTABLE && ARCH_ESP32P4
++	depends on DEBUG_KERNEL
++	default n
++	help
++	  Test exception recovery and protected kernel memory
++	  accesses during boot. Intended for development only.
++
+ # set if we are running in S-mode and can use SBI calls
+ config RISCV_SBI
+ 	bool
+diff --git a/arch/riscv/include/asm/asm-extable.h b/arch/riscv/include/asm/asm-extable.h
+index 37d425d7a..a1205de37 100644
+--- a/arch/riscv/include/asm/asm-extable.h
++++ b/arch/riscv/include/asm/asm-extable.h
+@@ -8,7 +8,7 @@
+ #define EX_TYPE_UACCESS_ERR_ZERO	3
+ #define EX_TYPE_LOAD_UNALIGNED_ZEROPAD	4
+ 
+-#ifdef CONFIG_MMU
++#if defined(CONFIG_MMU) || defined(CONFIG_RISCV_NOMMU_EXTABLE)
+ 
+ #ifdef __ASSEMBLER__
+ 
+@@ -79,8 +79,8 @@
+ 
+ #endif /* __ASSEMBLER__ */
+ 
+-#else /* CONFIG_MMU */
++#else /* No exception table support */
+ 	#define _ASM_EXTABLE_UACCESS_ERR(insn, fixup, err)
+-#endif /* CONFIG_MMU */
++#endif /* Exception table support */
+ 
+ #endif /* __ASM_ASM_EXTABLE_H */
+diff --git a/arch/riscv/include/asm/extable.h b/arch/riscv/include/asm/extable.h
+index 3eb5c1f7b..7d24b27ea 100644
+--- a/arch/riscv/include/asm/extable.h
++++ b/arch/riscv/include/asm/extable.h
+@@ -32,7 +32,7 @@ do {							\
+ 	(b)->data = (tmp).data;				\
+ } while (0)
+ 
+-#ifdef CONFIG_MMU
++#if defined(CONFIG_MMU) || defined(CONFIG_RISCV_NOMMU_EXTABLE)
+ bool fixup_exception(struct pt_regs *regs);
+ #else
+ static inline bool fixup_exception(struct pt_regs *regs) { return false; }
+diff --git a/arch/riscv/include/asm/uaccess.h b/arch/riscv/include/asm/uaccess.h
+index f5f4f7f85..f71119a7d 100644
+--- a/arch/riscv/include/asm/uaccess.h
++++ b/arch/riscv/include/asm/uaccess.h
+@@ -479,5 +479,10 @@ static inline void user_access_restore(unsigned long enabled) { }
+ 
+ #else /* CONFIG_MMU */
+ #include <asm-generic/uaccess.h>
++
++#ifdef CONFIG_RISCV_NOMMU_EXTABLE
++#include <asm/uaccess_nofault.h>
++#endif
++
+ #endif /* CONFIG_MMU */
+ #endif /* _ASM_RISCV_UACCESS_H */
+diff --git a/arch/riscv/kernel/Makefile b/arch/riscv/kernel/Makefile
+index df51b0961..a42a808d7 100644
+--- a/arch/riscv/kernel/Makefile
++++ b/arch/riscv/kernel/Makefile
+@@ -136,3 +136,6 @@ obj-$(CONFIG_ARCH_ESP32P4) += esp32p4_pmp.o
+ 
+ # ESP32-P4 native cache maintenance
+ obj-$(CONFIG_ARCH_ESP32P4) += esp32p4_cache.o
++obj-$(CONFIG_ARCH_ESP32P4) += esp32p4_nofault.o
++
++obj-$(CONFIG_RISCV_NOMMU_EXTABLE_SELFTEST) += esp32p4_extable_test.o
+diff --git a/arch/riscv/kernel/esp32p4_timer.c b/arch/riscv/kernel/esp32p4_timer.c
+index fea1f7a12..85671ca4e 100644
+--- a/arch/riscv/kernel/esp32p4_timer.c
++++ b/arch/riscv/kernel/esp32p4_timer.c
+@@ -20,13 +20,73 @@
+ #define P4_VALID            (1U << 29)
+ #define P4_HIGH_MASK        0x000fffffU
+ 
+-#define P4_SNAPSHOT_TIMEOUT 10000000U
++#define P4_SNAPSHOT_TIMEOUT 	10000000U
++#define P4_DIAG_UART_BASE       0x500ca000UL
++#define P4_DIAG_UART_FIFO       0x00
++#define P4_DIAG_UART_STATUS     0x1c
++#define P4_DIAG_UART_TX_SHIFT   16
++#define P4_DIAG_UART_TX_MASK    0xff
++#define P4_DIAG_UART_TX_LIMIT   127U
++#define P4_DIAG_UART_TIMEOUT    1000000U
+ 
+ static inline void __iomem *p4_timer_reg(unsigned long offset)
+ {
+     return (void __iomem *)(P4_TIMER_BASE + offset);
+ }
+ 
++static void notrace p4_timer_diag_putchar(unsigned char ch)
++{
++    u32 timeout = P4_DIAG_UART_TIMEOUT;
++    u32 status;
++    u32 count;
++
++    while (timeout--) {
++        status = readl_relaxed(
++            (void __iomem *)(P4_DIAG_UART_BASE +
++                             P4_DIAG_UART_STATUS));
++
++        count = (status >> P4_DIAG_UART_TX_SHIFT) &
++                P4_DIAG_UART_TX_MASK;
++
++        if (count < P4_DIAG_UART_TX_LIMIT) {
++            writel_relaxed(
++                (u32)ch,
++                (void __iomem *)(P4_DIAG_UART_BASE +
++                                 P4_DIAG_UART_FIFO));
++
++            asm volatile("fence iorw, iorw" ::: "memory");
++            return;
++        }
++
++        cpu_relax();
++    }
++}
++
++static void notrace p4_timer_diag_puts(const char *s)
++{
++    while (*s)
++        p4_timer_diag_putchar(*s++);
++}
++
++static void notrace p4_timer_diag_hex(u32 value)
++{
++    static const char digits[] = "0123456789ABCDEF";
++    int shift;
++
++    for (shift = 28; shift >= 0; shift -= 4)
++        p4_timer_diag_putchar(
++            digits[(value >> shift) & 0xf]);
++}
++
++static void notrace p4_timer_diag_reg(
++    const char *name, u32 value)
++{
++    p4_timer_diag_puts(name);
++    p4_timer_diag_puts("=0x");
++    p4_timer_diag_hex(value);
++    p4_timer_diag_puts("\r\n");
++}
++
+ u64 notrace esp32p4_systimer_read(void)
+ {
+     unsigned long flags;
+@@ -46,8 +106,9 @@ u64 notrace esp32p4_systimer_read(void)
+ 
+     while (!(readl_relaxed(p4_timer_reg(P4_UNIT0_OP)) &
+              P4_VALID)) {
++
+         if (!--timeout)
+-            goto fail;
++            goto fail_valid;
+ 
+         cpu_relax();
+     }
+@@ -64,7 +125,7 @@ u64 notrace esp32p4_systimer_read(void)
+             p4_timer_reg(P4_VALUE_LO));
+ 
+         if (!--timeout)
+-            goto fail;
++            goto fail_snapshot;
+ 
+     } while (lo != lo_check);
+ 
+@@ -72,12 +133,41 @@ u64 notrace esp32p4_systimer_read(void)
+ 
+     return ((u64)hi << 32) | lo;
+ 
+-fail:
+-    /*
+-     * The hardware counter is mandatory for this platform.
+-     * Continuing with a frozen counter could deadlock
+-     * delay loops and corrupt kernel timekeeping.
+-     */
++fail_valid:
++    p4_timer_diag_puts(
++        "\r\n[P4TIMER] FAIL-01 VALID TIMEOUT\r\n");
++    goto fail_dump;
++
++fail_snapshot:
++    p4_timer_diag_puts(
++        "\r\n[P4TIMER] FAIL-02 SNAPSHOT TIMEOUT\r\n");
++
++fail_dump:
++    p4_timer_diag_reg("SAVED_FLAGS", (u32)flags);
++
++    p4_timer_diag_reg("MSTATUS",
++                      csr_read(CSR_STATUS));
++
++    p4_timer_diag_reg("MCAUSE",
++                      csr_read(CSR_CAUSE));
++
++    p4_timer_diag_reg("MEPC",
++                      csr_read(CSR_EPC));
++
++    p4_timer_diag_reg("MINTSTATUS",
++                      csr_read(CSR_CLIC_MINTSTATUS));
++
++    p4_timer_diag_reg("UNIT0_OP",
++        readl_relaxed(p4_timer_reg(P4_UNIT0_OP)));
++
++    p4_timer_diag_reg("VALUE_HI",
++        readl_relaxed(p4_timer_reg(P4_VALUE_HI)));
++
++    p4_timer_diag_reg("VALUE_LO",
++        readl_relaxed(p4_timer_reg(P4_VALUE_LO)));
++
++    p4_timer_diag_puts("[P4TIMER] HALTED\r\n");
++
+     for (;;)
+         cpu_relax();
+ }
+diff --git a/arch/riscv/mm/Makefile b/arch/riscv/mm/Makefile
+index b916a68d3..8d196568b 100644
+--- a/arch/riscv/mm/Makefile
++++ b/arch/riscv/mm/Makefile
+@@ -13,7 +13,9 @@ endif
+ KCOV_INSTRUMENT_init.o := n
+ 
+ obj-y += init.o
+-obj-$(CONFIG_MMU) += extable.o fault.o pageattr.o pgtable.o tlbflush.o
++obj-$(CONFIG_MMU) += fault.o pageattr.o pgtable.o tlbflush.o
++obj-$(CONFIG_MMU) += extable.o
++obj-$(CONFIG_RISCV_NOMMU_EXTABLE) += extable.o
+ obj-y += cacheflush.o
+ obj-y += context.o
+ obj-y += pmem.o
+diff --git a/drivers/clocksource/timer-esp32p4-event.c b/drivers/clocksource/timer-esp32p4-event.c
+index c16f54df2..e214d78aa 100644
+--- a/drivers/clocksource/timer-esp32p4-event.c
++++ b/drivers/clocksource/timer-esp32p4-event.c
+@@ -100,19 +100,67 @@ static int p4_event_shutdown(struct clock_event_device *evt)
+ static int p4_event_periodic(struct clock_event_device *evt)
+ {
+     u32 period = DIV_ROUND_CLOSEST(ESP32P4_SYSTIMER_FREQ, HZ);
++    u32 config;
+ 
+     if (!period || period > P4_PERIOD_MASK)
+         return -EINVAL;
+ 
+     p4_stop();
+ 
++    /*
++     * ESP32-P4 periodic comparator rearm workaround.
++     *
++     * Consecutive periodic rearming may stop interrupt
++     * generation after the first event.
++     *
++     * Explicitly select one-shot mode before programming
++     * periodic mode again. Keep UNIT0 running to preserve
++     * clocksource and sched_clock continuity.
++     *
++     * Validated by P4Linux bare-metal REARM-STRESS
++     * and ATOMIC16/17 diagnostics.
++     */
++    config = p4_read(P4_TARGET0_CONF);
++    config &= ~P4_PERIOD_MODE;
++
++    p4_write(P4_TARGET0_CONF, config);
++
++    p4_fence();
++    p4_fence();
++
++    config = p4_read(P4_TARGET0_CONF);
++
++    if (config & P4_PERIOD_MODE) {
++        pr_err("One-shot transition failed\n");
++        return -EIO;
++    }
++
++    p4_ack();
++
+     /* UNIT0, periodic mode, period in hardware cycles. */
+-    p4_write(P4_TARGET0_CONF,
+-             P4_PERIOD_MODE | period);
++    config &= ~(P4_UNIT_SELECT |
++                P4_PERIOD_MODE |
++                P4_PERIOD_MASK);
++
++    config |= P4_PERIOD_MODE | period;
++
++    p4_write(P4_TARGET0_CONF, config);
++
++    p4_fence();
+ 
+     p4_write(P4_COMP0_LOAD, 1);
+ 
+     p4_fence();
++
++    config = p4_read(P4_TARGET0_CONF);
++
++    if (!(config & P4_PERIOD_MODE) ||
++        (config & P4_UNIT_SELECT) ||
++        (config & P4_PERIOD_MASK) != period) {
++        pr_err("Periodic comparator verification failed\n");
++        return -EIO;
++    }
++
+     p4_ack();
+     p4_start();
+ 
+diff --git a/drivers/tty/serial/esp32p4_uart.c b/drivers/tty/serial/esp32p4_uart.c
+index a30169c94..c7905d3cc 100644
+--- a/drivers/tty/serial/esp32p4_uart.c
++++ b/drivers/tty/serial/esp32p4_uart.c
+@@ -242,6 +242,7 @@ p4_uart_start_rx(struct uart_port *port)
+ static void p4_uart_receive(struct uart_port *port, u32 status)
+ {
+ 	unsigned int budget = P4_UART_RX_BUDGET;
++	bool sysrq_break = false;
+ 	struct tty_port *tport = &port->state->port;
+ 	struct esp32p4_uart *sport =
+ 		container_of(port, struct esp32p4_uart, port);
+@@ -260,18 +261,26 @@ static void p4_uart_receive(struct uart_port *port, u32 status)
+ 	if (status & P4_UART_FRAME_ERR)
+ 		port->icount.frame++;
+ 
+-	if (status & P4_UART_BREAK)
++	if (status & P4_UART_BREAK) {
+ 		port->icount.brk++;
++		sysrq_break = uart_handle_break(port);
++	}
+ 
+ 	while (budget-- && p4_uart_rx_count(port)) {
+ 		u8 ch = p4_uart_get_char(port);
+ 
+ 		port->icount.rx++;
+ 
++		if (sysrq_break) {
++			sysrq_break = false;
++			if (!ch)
++				continue;
++		}
++
+ 		if (!sport->rx_enabled)
+ 			continue;
+ 
+-		if (uart_handle_sysrq_char(port, ch))
++		if (uart_prepare_sysrq_char(port, ch))
+ 			continue;
+ 
+ 		uart_insert_char(port, 0, 0, ch, TTY_NORMAL);
+@@ -309,7 +318,7 @@ p4_uart_interrupt(int irq, void *dev_id)
+ 	if (status & P4_UART_TX_EMPTY)
+ 		p4_uart_transmit(port);
+ 
+-	uart_port_unlock_irqrestore(port, flags);
++	uart_unlock_and_check_sysrq_irqrestore(port, flags);
+ 
+ 	return IRQ_HANDLED;
+ }
+@@ -778,7 +787,7 @@ static int p4_uart_probe(struct platform_device *pdev)
+ 	port->flags = UPF_BOOT_AUTOCONF | UPF_FIXED_PORT |
+ 		      UPF_FIXED_TYPE;
+ 	port->ops = &p4_uart_ops;
+-	port->has_sysrq = 0;
++	port->has_sysrq = IS_ENABLED(CONFIG_MAGIC_SYSRQ_SERIAL);
+ 
+ 	sport->rx_enabled = true;
+ 
+diff --git a/include/linux/uaccess.h b/include/linux/uaccess.h
+index 1beb5b395..b7e66088b 100644
+--- a/include/linux/uaccess.h
++++ b/include/linux/uaccess.h
+@@ -503,6 +503,7 @@ copy_struct_to_user(void __user *dst, size_t usize, const void *src,
+ }
+ 
+ bool copy_from_kernel_nofault_allowed(const void *unsafe_src, size_t size);
++bool copy_to_kernel_nofault_allowed(const void *unsafe_dst, size_t size);
+ 
+ long copy_from_kernel_nofault(void *dst, const void *src, size_t size);
+ long notrace copy_to_kernel_nofault(void *dst, const void *src, size_t size);
+diff --git a/kernel/exit.c b/kernel/exit.c
+index 9f74e8f1c..46224785b 100644
+--- a/kernel/exit.c
++++ b/kernel/exit.c
+@@ -899,6 +899,7 @@ void __noreturn do_exit(long code)
+ 	struct task_struct *tsk = current;
+ 	int group_dead;
+ 
++	pr_info("P4WAIT E01 pid=%d code=%ld\n", tsk->pid, code);
+ 	WARN_ON(irqs_disabled());
+ 	WARN_ON(tsk->plug);
+ 
+@@ -951,7 +952,9 @@ void __noreturn do_exit(long code)
+ 	 */
+ 	perf_event_exit_task(tsk);
+ 
++	pr_info("P4WAIT E02 pid=%d\n", tsk->pid);
+ 	exit_mm();
++	pr_info("P4WAIT E03 pid=%d\n", tsk->pid);
+ 
+ 	if (group_dead)
+ 		acct_process();
+@@ -975,7 +978,9 @@ void __noreturn do_exit(long code)
+ 	flush_ptrace_hw_breakpoint(tsk);
+ 
+ 	exit_tasks_rcu_start();
++	pr_info("P4WAIT E04 pid=%d\n", tsk->pid);
+ 	exit_notify(tsk, group_dead);
++	pr_info("P4WAIT E05 pid=%d\n", tsk->pid);
+ 	proc_exit_connector(tsk);
+ 	mpol_put_task_policy(tsk);
+ #ifdef CONFIG_FUTEX
+@@ -1006,6 +1011,7 @@ void __noreturn do_exit(long code)
+ 	exit_tasks_rcu_finish();
+ 
+ 	lockdep_free_task(tsk);
++	pr_info("P4WAIT E06 pid=%d\n", tsk->pid);
+ 	do_task_dead();
+ }
+ 
+@@ -1700,6 +1706,8 @@ static long do_wait(struct wait_opts *wo)
+ {
+ 	int retval;
+ 
++	pr_info("P4WAIT W01 pid=%d target=%d flags=%x\n",
++		current->pid, pid_nr(wo->wo_pid), wo->wo_flags);
+ 	trace_sched_process_wait(wo->wo_pid);
+ 
+ 	init_waitqueue_func_entry(&wo->child_wait, child_wait_callback);
+@@ -1709,15 +1717,21 @@ static long do_wait(struct wait_opts *wo)
+ 	do {
+ 		set_current_state(TASK_INTERRUPTIBLE);
+ 		retval = __do_wait(wo);
++		pr_info("P4WAIT W02 pid=%d ret=%d\n",
++			current->pid, retval);
+ 		if (retval != -ERESTARTSYS)
+ 			break;
+ 		if (signal_pending(current))
+ 			break;
++		pr_info("P4WAIT W03 pid=%d\n", current->pid);
+ 		schedule();
++		pr_info("P4WAIT W04 pid=%d\n", current->pid);
+ 	} while (1);
+ 
+ 	__set_current_state(TASK_RUNNING);
+ 	remove_wait_queue(&current->signal->wait_chldexit, &wo->child_wait);
++	pr_info("P4WAIT W05 pid=%d ret=%d\n",
++		current->pid, retval);
+ 	return retval;
+ }
+ 
+diff --git a/mm/maccess.c b/mm/maccess.c
+index 486559d68..514943791 100644
+--- a/mm/maccess.c
++++ b/mm/maccess.c
+@@ -52,6 +52,12 @@ long copy_from_kernel_nofault(void *dst, const void *src, size_t size)
+ }
+ EXPORT_SYMBOL_GPL(copy_from_kernel_nofault);
+ 
++bool __weak copy_to_kernel_nofault_allowed(const void *unsafe_dst,
++                                           size_t size)
++{
++	return true;
++}
++
+ #define copy_to_kernel_nofault_loop(dst, src, len, type, err_label)	\
+ 	while (len >= sizeof(type)) {					\
+ 		__put_kernel_nofault(dst, src, type, err_label);	\
+@@ -68,6 +74,9 @@ long copy_to_kernel_nofault(void *dst, const void *src, size_t size)
+ 	if (!IS_ENABLED(CONFIG_HAVE_EFFICIENT_UNALIGNED_ACCESS))
+ 		align = (unsigned long)dst | (unsigned long)src;
+ 
++	if (!copy_to_kernel_nofault_allowed(dst, size))
++		return -EFAULT;
++
+ 	pagefault_disable();
+ 	if (!(align & 7))
+ 		copy_to_kernel_nofault_loop(dst, src, size, u64, Efault);
+diff --git a/arch/riscv/include/asm/uaccess_nofault.h b/arch/riscv/include/asm/uaccess_nofault.h
+new file mode 100644
+index 000000000..b4c74a65f
+--- /dev/null
++++ b/arch/riscv/include/asm/uaccess_nofault.h
+@@ -0,0 +1,60 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++
++#ifndef _ASM_RISCV_UACCESS_NOFAULT_H
++#define _ASM_RISCV_UACCESS_NOFAULT_H
++
++#include <linux/types.h>
++#include <asm/asm-extable.h>
++
++/*
++ * Fault-protected kernel memory accesses for RISC-V NOMMU.
++ *
++ * Byte accesses avoid alignment exceptions and work on RV32
++ * independently of the size and alignment of the object.
++ */
++
++#undef __get_kernel_nofault
++#undef __put_kernel_nofault
++
++#define __get_kernel_nofault(dst, src, type, err_label)       \
++do {                                                        \
++    const u8 *__nf_src = (const u8 *)(src);                   \
++    u8 *__nf_dst = (u8 *)(dst);                              \
++    unsigned int __nf_i;                                    \
++                                                            \
++    for (__nf_i = 0; __nf_i < sizeof(type); __nf_i++) {      \
++        unsigned long __nf_value;                           \
++                                                            \
++        asm goto (                                          \
++            "1: lbu %0, 0(%1)\n"                            \
++            _ASM_EXTABLE(1b, %l2)                            \
++            : "=&r" (__nf_value)                            \
++            : "r" (__nf_src + __nf_i)                       \
++            : "memory"                                      \
++            : err_label);                                   \
++                                                            \
++        __nf_dst[__nf_i] = (u8)__nf_value;                   \
++    }                                                       \
++} while (0)
++
++#define __put_kernel_nofault(dst, src, type, err_label)       \
++do {                                                        \
++    u8 *__nf_dst = (u8 *)(dst);                              \
++    const u8 *__nf_src = (const u8 *)(src);                   \
++    unsigned int __nf_i;                                    \
++                                                            \
++    for (__nf_i = 0; __nf_i < sizeof(type); __nf_i++) {      \
++        unsigned long __nf_value = __nf_src[__nf_i];         \
++                                                            \
++        asm goto (                                          \
++            "1: sb %0, 0(%1)\n"                             \
++            _ASM_EXTABLE(1b, %l2)                            \
++            :                                               \
++            : "r" (__nf_value),                             \
++              "r" (__nf_dst + __nf_i)                       \
++            : "memory"                                      \
++            : err_label);                                   \
++    }                                                       \
++} while (0)
++
++#endif /* _ASM_RISCV_UACCESS_NOFAULT_H */
+diff --git a/arch/riscv/kernel/esp32p4_extable_test.c b/arch/riscv/kernel/esp32p4_extable_test.c
+new file mode 100644
+index 000000000..6ba2405bc
+--- /dev/null
++++ b/arch/riscv/kernel/esp32p4_extable_test.c
+@@ -0,0 +1,286 @@
++// SPDX-License-Identifier: GPL-2.0-only
++
++#include <linux/init.h>
++#include <linux/kernel.h>
++#include <linux/errno.h>
++#include <linux/extable.h>
++#include <linux/string.h>
++#include <linux/uaccess.h>
++
++#include <asm/asm-extable.h>
++
++#define TEST_PREFIX "P4Linux EXTABLE: "
++
++static int __init p4_extable_test_trap(void)
++{
++	unsigned long fault_pc;
++
++	asm volatile(
++		"la %0, 1f\n"
++		"j 2f\n"
++		"1: .2byte 0x0000\n"
++		"2:\n"
++		_ASM_EXTABLE(1b, 3f)
++		"j 4f\n"
++		"3: nop\n"
++		"4:\n"
++		: "=r" (fault_pc)
++		:
++		: "memory");
++
++	if (!search_exception_tables(fault_pc)) {
++		pr_err(TEST_PREFIX "EXT01 FAIL\n");
++		return -EINVAL;
++	}
++
++	pr_info(TEST_PREFIX "EXT01 PASS: entry at %px\n",
++		(void *)fault_pc);
++
++	pr_info(TEST_PREFIX "EXT02: triggering illegal instruction\n");
++
++	asm goto(
++		"1: .2byte 0x0000\n"
++		_ASM_EXTABLE(1b, %l0)
++		:
++		:
++		: "memory"
++		: recovered);
++
++	pr_err(TEST_PREFIX "EXT02 FAIL: no exception\n");
++	return -EINVAL;
++
++recovered:
++	pr_info(TEST_PREFIX "EXT02 PASS: exception recovered\n");
++	pr_info(TEST_PREFIX "EXT03 PASS: execution resumed\n");
++
++	return 0;
++}
++
++static int __init p4_extable_test_nofault(void)
++{
++	u8 src[16] __aligned(8);
++	u8 dst[16] __aligned(8);
++	char text[16];
++	unsigned int i;
++	unsigned int size;
++	long ret;
++
++	for (i = 0; i < sizeof(src); i++)
++		src[i] = 0x30 + i;
++
++	for (size = 1; size <= 8; size <<= 1) {
++		memset(dst, 0, sizeof(dst));
++
++		ret = copy_from_kernel_nofault(dst, src, size);
++
++		if (ret || memcmp(dst, src, size)) {
++			pr_err(TEST_PREFIX
++			       "NF01 FAIL: size=%u ret=%ld\n",
++			       size, ret);
++			return -EINVAL;
++		}
++
++		pr_info(TEST_PREFIX "NF01 PASS: read %u bytes\n",
++			size);
++	}
++
++	for (size = 1; size <= 8; size <<= 1) {
++		memset(dst, 0, sizeof(dst));
++
++		ret = copy_to_kernel_nofault(dst, src, size);
++
++		if (ret || memcmp(dst, src, size)) {
++			pr_err(TEST_PREFIX
++			       "NF02 FAIL: size=%u ret=%ld\n",
++			       size, ret);
++			return -EINVAL;
++		}
++
++		pr_info(TEST_PREFIX "NF02 PASS: write %u bytes\n",
++			size);
++	}
++
++	memset(dst, 0, sizeof(dst));
++
++	ret = copy_from_kernel_nofault(dst + 1, src + 1, 8);
++
++	if (ret || memcmp(dst + 1, src + 1, 8)) {
++		pr_err(TEST_PREFIX "NF03 FAIL: ret=%ld\n", ret);
++		return -EINVAL;
++	}
++
++	pr_info(TEST_PREFIX "NF03 PASS: unaligned read\n");
++
++	memset(dst, 0, sizeof(dst));
++
++	ret = copy_to_kernel_nofault(dst + 1, src + 1, 8);
++
++	if (ret || memcmp(dst + 1, src + 1, 8)) {
++		pr_err(TEST_PREFIX "NF04 FAIL: ret=%ld\n", ret);
++		return -EINVAL;
++	}
++
++	pr_info(TEST_PREFIX "NF04 PASS: unaligned write\n");
++
++	memset(text, 0, sizeof(text));
++
++	ret = strncpy_from_kernel_nofault(
++		text, "P4Linux", sizeof(text));
++
++	if (ret != sizeof("P4Linux") || strcmp(text, "P4Linux")) {
++		pr_err(TEST_PREFIX "NF05 FAIL: ret=%ld\n", ret);
++		return -EINVAL;
++	}
++
++	pr_info(TEST_PREFIX "NF05 PASS: string read\n");
++
++	return 0;
++}
++
++
++static int __init p4_extable_test_ranges(void)
++{
++    u32 src = 0x12345678;
++    u32 dst = 0;
++    long ret;
++    unsigned int i;
++
++    static const struct {
++        unsigned long addr;
++        size_t size;
++    } invalid[] = {
++        { 0x00000000UL, 4 },
++        { 0x00000004UL, 4 },
++        { 0x4a000000UL, 4 },
++        { 0x49fffffeUL, 4 },
++        { 0x48000000UL, (size_t)-1 },
++    };
++
++    ret = copy_from_kernel_nofault(&dst, &src, sizeof(src));
++
++    if (ret || dst != src) {
++        pr_err("P4Linux EXTABLE: RANGE01 FAIL ret=%ld\n", ret);
++        return -EINVAL;
++    }
++
++    pr_info("P4Linux EXTABLE: RANGE01 PASS\n");
++
++    for (i = 0; i < ARRAY_SIZE(invalid); i++) {
++        if (copy_from_kernel_nofault_allowed(
++                (const void *)invalid[i].addr,
++                invalid[i].size)) {
++            pr_err("P4Linux EXTABLE: RANGE%02u FAIL: range allowed\n",
++                   i + 2);
++            return -EINVAL;
++        }
++
++        if (invalid[i].size > sizeof(dst)) {
++            pr_info("P4Linux EXTABLE: RANGE%02u PASS: oversized range rejected\n",
++                    i + 2);
++            continue;
++        }
++
++        dst = 0xa5a5a5a5;
++
++        ret = copy_from_kernel_nofault(
++            &dst,
++            (const void *)invalid[i].addr,
++            invalid[i].size);
++
++        if (ret != -ERANGE || dst != 0xa5a5a5a5) {
++            pr_err("P4Linux EXTABLE: RANGE%02u FAIL ret=%ld\n",
++                   i + 2, ret);
++            return -EINVAL;
++        }
++
++        pr_info("P4Linux EXTABLE: RANGE%02u PASS ret=%ld\n",
++                i + 2, ret);
++    }
++
++    return 0;
++}
++
++
++static int __init p4_extable_test_write_ranges(void)
++{
++	u32 src = 0x12345678;
++	u32 dst = 0;
++	long ret;
++	unsigned int i;
++
++	static const struct {
++		unsigned long addr;
++		size_t size;
++	} invalid[] = {
++		{ 0x00000000UL, 4 },
++		{ 0x00000004UL, 4 },
++		{ 0x4a000000UL, 4 },
++		{ 0x49fffffeUL, 4 },
++		{ 0x48000000UL, (size_t)-1 },
++		{ 0x500ca000UL, 4 },
++	};
++
++	ret = copy_to_kernel_nofault(&dst, &src, sizeof(src));
++
++	if (ret || dst != src) {
++		pr_err(TEST_PREFIX "WRITE01 FAIL ret=%ld\n", ret);
++		return -EINVAL;
++	}
++
++	pr_info(TEST_PREFIX "WRITE01 PASS\n");
++
++	for (i = 0; i < ARRAY_SIZE(invalid); i++) {
++		void *addr = (void *)invalid[i].addr;
++
++		if (copy_to_kernel_nofault_allowed(addr,
++						  invalid[i].size)) {
++			pr_err(TEST_PREFIX "WRITE%02u FAIL: range allowed\n",
++			       i + 2);
++			return -EINVAL;
++		}
++
++		pr_info(TEST_PREFIX "WRITE%02u PASS: range rejected\n",
++			i + 2);
++	}
++
++	ret = copy_to_kernel_nofault((void *)0x00000004UL,
++				     &src, sizeof(src));
++
++	if (ret != -EFAULT) {
++		pr_err(TEST_PREFIX "WRITE08 FAIL ret=%ld\n", ret);
++		return -EINVAL;
++	}
++
++	pr_info(TEST_PREFIX "WRITE08 PASS ret=%ld\n", ret);
++
++	return 0;
++}
++
++static int __init p4_extable_selftest(void)
++{
++	int ret;
++
++	pr_info(TEST_PREFIX "Starting selftest\n");
++
++	ret = p4_extable_test_trap();
++	if (ret)
++		return ret;
++
++	ret = p4_extable_test_nofault();
++	if (ret)
++		return ret;
++
++	ret = p4_extable_test_ranges();
++	if (ret)
++		return ret;
++
++	ret = p4_extable_test_write_ranges();
++	if (ret)
++		return ret;
++
++	pr_info(TEST_PREFIX "SELFTEST SUCCESS\n");
++
++	return 0;
++}
++
++late_initcall(p4_extable_selftest);
+diff --git a/arch/riscv/kernel/esp32p4_nofault.c b/arch/riscv/kernel/esp32p4_nofault.c
+new file mode 100644
+index 000000000..6b71c3380
+--- /dev/null
++++ b/arch/riscv/kernel/esp32p4_nofault.c
+@@ -0,0 +1,40 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * P4Linux - ESP32-P4 NOMMU nofault memory access policy.
++ *
++ * Reject speculative accesses outside mapped PSRAM.
++ * Exception tables cannot recover from a bus transaction
++ * that never completes.
++ */
++
++#include <linux/types.h>
++#include <linux/uaccess.h>
++
++#define P4_PSRAM_BASE  0x48000000UL
++#define P4_PSRAM_END   0x4a000000UL
++
++static bool p4_nofault_range_allowed(const void *ptr,
++                                     size_t size)
++{
++    unsigned long addr = (unsigned long)ptr;
++
++    if (addr < P4_PSRAM_BASE || addr >= P4_PSRAM_END)
++        return false;
++
++    if (size > P4_PSRAM_END - addr)
++        return false;
++
++    return true;
++}
++
++bool copy_from_kernel_nofault_allowed(const void *unsafe_src,
++                                     size_t size)
++{
++    return p4_nofault_range_allowed(unsafe_src, size);
++}
++
++bool copy_to_kernel_nofault_allowed(const void *unsafe_dst,
++                                   size_t size)
++{
++    return p4_nofault_range_allowed(unsafe_dst, size);
++}

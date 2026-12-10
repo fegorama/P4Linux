@@ -1,3 +1,9 @@
+#include "p4_retention.h"
+#include "p4_flight_recorder.h"
+
+#ifdef P4_FLASH_RWDT_BOOT_TRACE
+void p4_flash_rwdt_trace_bsp_entry(void);
+#endif
 
 /*
  * P4Linux Loader v0.2.0
@@ -23,6 +29,7 @@
 #include "soc/soc.h"
 
 #include "p4_trap.h"
+#include "p4_atomic.h"
 #include "p4_clic.h"
 #include "p4_systimer.h"
 #include "p4_pmp.h"
@@ -475,9 +482,39 @@ void IRAM_ATTR start_cpu0(void)
         ::: "memory"
     );
 
+#if P4_RETENTION_TEST || P4_FLIGHT_RECORDER_TEST
+    /*
+     * DEBUG65: Capture ROM saved PC before loader initialization.
+     * Read-only access; do not modify ROM-owned memory.
+     */
+    const uint32_t rom_saved_pc =
+        *(const volatile uint32_t *)(uintptr_t)0x4ff3fff8U;
+#endif
+
+#ifdef P4_FLASH_RWDT_BOOT_TRACE
+    p4_flash_rwdt_trace_bsp_entry();
+#endif
     loader_disable_watchdog();
     loader_banner();
     loader_cpu_info();
+
+#if P4_RETENTION_TEST
+    esp_rom_printf(
+        "[PC] ROM saved PC: 0x%08x\n",
+        (unsigned int)rom_saved_pc
+    );
+
+    p4_retention_test();
+#endif
+
+#if P4_FLIGHT_RECORDER_TEST
+    esp_rom_printf(
+        "[PC] ROM saved PC: 0x%08x\n",
+        (unsigned int)rom_saved_pc
+    );
+
+    p4_flight_recorder_test();
+#endif
 
     if (!p4_flash_init())
         loader_fail("Flash initialization failed");
@@ -581,6 +618,10 @@ void IRAM_ATTR start_cpu0(void)
     p4_trap_init();
     p4_trap_test();
 
+    if (!p4_atomic_test())
+        loader_fail("Atomic instruction diagnostics failed");
+
+
     p4_clic_init();
     p4_clic_test();
 
@@ -591,6 +632,17 @@ void IRAM_ATTR start_cpu0(void)
     p4_systimer_irq_test();
 
     p4_systimer_oneshot_test();
+
+    if (!p4_atomic_irq_test())
+        loader_fail("Atomic IRQ diagnostics failed");
+
+    if (!p4_systimer_rearm_test())
+        loader_fail("SYSTIMER rearm diagnostics failed");
+
+    if (!p4_atomic_periodic_test())
+        loader_fail("Atomic periodic stress failed");
+
+
 
     p4_pmp_test();
     loader_user_memory_init();

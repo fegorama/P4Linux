@@ -42,3 +42,16 @@ __pycache__/
 
 # Local BSP backups
 /bsp/**/*.bak
+
+/bootloader/esp32p4/build-atomic/
+/bootloader/esp32p4/build-retention/
+/bootloader/esp32p4/build-retention-nowdt/
+/bootloader/esp32p4/build-retention-nowdt-nocal/
+/bootloader/esp32p4/build-retention-pc/
+/bootloader/esp32p4/build-flight-recorder/
+/bootloader/esp32p4/build-flight-recorder-rwdt/
+/bootloader/esp32p4/build-flight-recorder-fnv/
+
+/bootloader/esp32p4/build-flight-recorder-csr/
+
+/bootloader/esp32p4/build-flight-recorder-cycle/
