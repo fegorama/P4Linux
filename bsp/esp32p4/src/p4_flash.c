@@ -7,6 +7,21 @@
 #include "esp_rom_sys.h"
 #include "esp_memory_utils.h"
 
+#ifdef P4_FLASH_CLOCK_TEST
+#include "hal/cache_hal.h"
+#include "hal/cache_ll.h"
+#include "p4_mmio.h"
+#include "p4_systimer.h"
+#include "soc/spi_mem_reg.h"
+#endif
+
+#ifdef P4_FLASH_RWDT_TEST
+#include "esp_rom_uart.h"
+#include "hal/wdt_hal.h"
+#include "soc/lp_clkrst_reg.h"
+#include "soc/lp_wdt_reg.h"
+#endif
+
 static DRAM_ATTR uint8_t flash_buffer[P4_FLASH_BUFFER_SIZE]
     __attribute__((aligned(64)));
 
@@ -221,11 +236,140 @@ bool p4_flash_crc32(
     return true;
 }
 
+#ifdef P4_FLASH_CLOCK_TEST
+static bool IRAM_ATTR flash_clock_snapshot(uint32_t *value)
+{
+    p4_mmio_write32(P4_SYSTIMER_UNIT0_OP, P4_SYSTIMER_UPDATE);
+    p4_mmio_fence();
+
+    for (uint32_t poll = 0; poll < P4_SYSTIMER_TIMEOUT; poll++) {
+        if (p4_mmio_read32(P4_SYSTIMER_UNIT0_OP) & P4_SYSTIMER_VALID) {
+            *value = p4_mmio_read32(P4_SYSTIMER_VALUE_LO);
+            return true;
+        }
+    }
+
+    return false;
+}
+
+static bool IRAM_ATTR flash_clock_cache_test(
+    const esp_flash_os_functions_t *guard,
+    void *arg,
+    uint32_t *delta)
+{
+    uint32_t first;
+    uint32_t last;
+    bool advanced = false;
+
+    if (p4_mmio_read32(SPI1_MEM_C_CMD_REG) != 0 ||
+        guard->start(arg) != ESP_OK)
+        return false;
+
+    /* No command is issued while the guard owns the cache. */
+    if (!cache_hal_is_cache_enabled(CACHE_LL_LEVEL_EXT_MEM,
+                                    CACHE_TYPE_INSTRUCTION) &&
+        !cache_hal_is_cache_enabled(CACHE_LL_LEVEL_EXT_MEM,
+                                    CACHE_TYPE_DATA) &&
+        flash_clock_snapshot(&first) && flash_clock_snapshot(&last)) {
+        *delta = last - first;
+        advanced = *delta != 0 && *delta < P4_SYSTIMER_FREQ;
+    }
+
+    return guard->end(arg) == ESP_OK && advanced;
+}
+#endif
+
+#ifdef P4_FLASH_RWDT_TEST
+static bool IRAM_ATTR flash_rwdt_wait(
+    const esp_flash_os_functions_t *guard,
+    void *arg,
+    wdt_hal_context_t *wdt)
+{
+    if (p4_mmio_read32(SPI1_MEM_C_CMD_REG) != 0 ||
+        guard->start(arg) != ESP_OK)
+        return false;
+
+    wdt_hal_write_protect_disable(wdt);
+    wdt_hal_enable(wdt);
+    wdt_hal_write_protect_enable(wdt);
+    p4_mmio_fence();
+
+    /* Intentional software stall. The armed LP watchdog reboots CPU0. */
+    for (;;)
+        __asm__ volatile ("nop");
+}
+
+static bool flash_rwdt_test(void)
+{
+    const uint32_t timeout_ticks = 1500000U;
+    const uint32_t stage_mask =
+        LP_WDT_WDT_STG0_M | LP_WDT_WDT_STG1_M | LP_WDT_WDT_STG2_M |
+        LP_WDT_WDT_STG3_M | LP_WDT_WDT_FLASHBOOT_MOD_EN_M | LP_WDT_WDT_EN_M;
+    wdt_hal_context_t wdt;
+    uint8_t command;
+
+    esp_rom_printf("[FLASH-RWDT] Disarmed. Send r within 15 s to reset\n");
+    for (uint32_t slot = 0; slot < 15000U; slot++) {
+        if (esp_rom_output_rx_one_char(&command) == 0 && command == 'r') {
+            uint32_t config;
+            uint32_t hold;
+            uint32_t clock;
+            esp_flash_t *chip = esp_flash_default_chip;
+
+            wdt_hal_init(&wdt, WDT_RWDT, 0, false);
+            wdt_hal_write_protect_disable(&wdt);
+            wdt_hal_disable(&wdt);
+            wdt_hal_set_flashboot_en(&wdt, false);
+            wdt_hal_config_stage(&wdt, WDT_STAGE0, timeout_ticks,
+                                 WDT_STAGE_ACTION_RESET_SYSTEM);
+            wdt_hal_config_stage(&wdt, WDT_STAGE1, 0, WDT_STAGE_ACTION_OFF);
+            wdt_hal_config_stage(&wdt, WDT_STAGE2, 0, WDT_STAGE_ACTION_OFF);
+            wdt_hal_config_stage(&wdt, WDT_STAGE3, 0, WDT_STAGE_ACTION_OFF);
+            wdt_hal_write_protect_enable(&wdt);
+            p4_mmio_fence();
+
+            config = p4_mmio_read32(LP_WDT_CONFIG0_REG);
+            hold = p4_mmio_read32(LP_WDT_CONFIG1_REG);
+            clock = p4_mmio_read32(LP_CLKRST_LP_CLK_CONF_REG) &
+                    LP_CLKRST_SLOW_CLK_SEL_M;
+            if ((config & stage_mask) !=
+                ((uint32_t)WDT_STAGE_ACTION_RESET_SYSTEM << LP_WDT_WDT_STG0_S) ||
+                hold == 0)
+                return false;
+
+            esp_rom_printf("[FLASH-RWDT] Arming: request=%u hold=%u slow_sel=%u\n",
+                           (unsigned int)timeout_ticks, (unsigned int)hold,
+                           (unsigned int)(clock >> LP_CLKRST_SLOW_CLK_SEL_S));
+            return flash_rwdt_wait(chip->os_func, chip->os_func_data, &wdt);
+        }
+        esp_rom_delay_us(1000);
+    }
+
+    return true;
+}
+#endif
+
 bool p4_flash_test(void)
 {
     uint8_t header[16];
     uint32_t crc1;
     uint32_t crc2;
+
+#ifdef P4_FLASH_CLOCK_TEST
+    uint32_t delta = 0;
+    esp_flash_t *chip = esp_flash_default_chip;
+    bool clock_ok;
+
+    if (!flash_initialized)
+        return false;
+
+    p4_systimer_init();
+    clock_ok = flash_clock_cache_test(chip->os_func, chip->os_func_data, &delta);
+    esp_rom_printf("[FLASH-CLOCK] Cache guard: %s, delta=%u ticks\n",
+                   clock_ok ? "PASS" : "FAIL", (unsigned int)delta);
+    if (!clock_ok)
+        return false;
+#endif
 
     static const uint8_t crc_vector[] = "123456789";
 
@@ -304,6 +448,10 @@ bool p4_flash_test(void)
 
     esp_rom_printf("[FLASH] SUCCESS\n");
 
+#ifdef P4_FLASH_RWDT_TEST
+    return flash_rwdt_test();
+#else
     return true;
+#endif
 }
 

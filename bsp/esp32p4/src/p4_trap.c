@@ -1,5 +1,9 @@
 
 #include "p4_trap.h"
+
+#if P4_CSR_PROBE_TEST
+#include "p4_csr_probe.h"
+#endif
 #include "p4_clic.h"
 #include "p4_user.h"
 
@@ -16,6 +20,9 @@
 
 extern int p4_test_ecall(void);
 extern void p4_test_illegal(void);
+
+extern const char p4_atomic_ecall_pc[];
+extern const char p4_atomic_ecall_resume[];
 
 extern const char p4_test_ecall_pc[];
 extern const char p4_test_ecall_resume[];
@@ -177,6 +184,24 @@ if (frame->mcause & P4_MCAUSE_INTERRUPT) {
 
     case P4_EXC_ECALL_M:
 
+        /*
+         * ATOMIC14: controlled reservation test.
+         * Do not print or perform explicit atomic operations.
+         */
+
+        if (frame->mepc ==
+            (uint32_t)(uintptr_t)p4_atomic_ecall_pc) {
+
+            if (frame->x[17] != 0x5035U)
+                p4_trap_fatal();
+
+            frame->mepc =
+                (uint32_t)(uintptr_t)p4_atomic_ecall_resume;
+
+            return;
+        }
+
+
         if (frame->mepc !=
             (uint32_t)(uintptr_t)p4_test_ecall_pc) {
             p4_trap_fatal();
@@ -192,12 +217,24 @@ if (frame->mcause & P4_MCAUSE_INTERRUPT) {
 
         ecall_count++;
 
+        esp_rom_printf(
+            "[TRAP] Interrupted SP=0x%08x frame=0x%08x\n",
+            frame->x[2],
+            (uint32_t)(uintptr_t)frame
+        );
+
+
         frame->mepc =
             (uint32_t)(uintptr_t)p4_test_ecall_resume;
 
         return;
 
     case P4_EXC_ILLEGAL_INSN:
+
+#if P4_CSR_PROBE_TEST
+        if (p4_csr_probe_handle_trap(frame))
+            return;
+#endif
 
         if (frame->mepc !=
             (uint32_t)(uintptr_t)p4_test_illegal_pc) {

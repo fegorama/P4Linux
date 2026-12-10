@@ -11,8 +11,6 @@
 
 p4_trap_entry:
 
-p4_trap_entry:
-
     /*
      * Stack exchange:
      *
@@ -124,6 +122,9 @@ p4_trap_entry:
     .option push
     .option norelax
     la gp, __global_pointer$
+
+
+
     .option pop
 
     /*
@@ -301,6 +302,45 @@ p4_test_illegal_resume:
     ret
 
     .size p4_test_illegal, .-p4_test_illegal
+
+    /*
+     * ATOMIC14: reservation across a synchronous trap.
+     *
+     * a0: target address
+     * a1: new value
+     * a2: pointer to previous value
+     *
+     * Returns SC status in a0.
+     */
+
+    .balign 4
+    .global p4_atomic_ecall_lrsc
+    .type p4_atomic_ecall_lrsc, @function
+
+p4_atomic_ecall_lrsc:
+
+    li a7, 0x5035
+
+    lr.w.aq t0, (a0)
+
+    .global p4_atomic_ecall_pc
+
+p4_atomic_ecall_pc:
+    ecall
+
+    .global p4_atomic_ecall_resume
+
+p4_atomic_ecall_resume:
+
+    sc.w.rl t1, a1, (a0)
+
+    sw t0, 0(a2)
+
+    mv a0, t1
+
+    ret
+
+    .size p4_atomic_ecall_lrsc, .-p4_atomic_ecall_lrsc
 
     .option pop
 

@@ -458,9 +458,40 @@ static void IRAM_ATTR p4_systimer_start_periodic(
 
     p4_systimer_stop();
 
+    /*
+     * ESP32-P4 periodic comparator rearm workaround.
+     *
+     * Consecutive periodic rearming may stop interrupt
+     * generation after the first event.
+     *
+     * Explicitly select one-shot mode before programming
+     * periodic mode again. Keep UNIT0 running.
+     *
+     * Validated by REARM-C and REARM-D diagnostics.
+     */
+
     config = p4_mmio_read32(
         P4_SYSTIMER_TARGET0_CONF
     );
+
+    config &= ~P4_SYSTIMER_PERIOD_MODE;
+
+    p4_mmio_write32(
+        P4_SYSTIMER_TARGET0_CONF,
+        config
+    );
+
+    p4_mmio_fence();
+    p4_mmio_fence();
+
+    config = p4_mmio_read32(
+        P4_SYSTIMER_TARGET0_CONF
+    );
+
+    if (config & P4_SYSTIMER_PERIOD_MODE)
+        p4_systimer_fatal("One-shot transition failed");
+
+    p4_systimer_ack();
 
     config &= ~(P4_SYSTIMER_UNIT_SEL |
                 P4_SYSTIMER_PERIOD_MODE |
@@ -1258,4 +1289,259 @@ void IRAM_ATTR p4_systimer_oneshot_test(void)
     esp_rom_printf("[TIMER] ONESHOT SUCCESS\n");
 }
 
+/*
+ * P4Linux continuous periodic diagnostic interface.
+ *
+ * Single-core operation.
+ * Interrupt delivery is controlled by the caller.
+ */
 
+bool IRAM_ATTR p4_systimer_periodic_begin(uint32_t hz)
+{
+    uint32_t flags;
+    uint32_t period;
+
+    if (hz == 0 || hz > P4_SYSTIMER_FREQ)
+        return false;
+
+    if ((P4_SYSTIMER_FREQ % hz) != 0)
+        return false;
+
+    period = P4_SYSTIMER_FREQ / hz;
+
+    if (period == 0 ||
+        period > P4_SYSTIMER_PERIOD_MASK)
+        return false;
+
+    flags = p4_systimer_irq_save();
+
+    p4_systimer_stop();
+
+    timer_irq_count = 0;
+    timer_irq_goal = UINT32_MAX;
+    timer_irq_mcause = 0;
+    timer_irq_level = 0;
+
+    timer_first_tick = 0;
+    timer_last_tick = 0;
+
+    p4_systimer_start_periodic(hz);
+
+    p4_systimer_irq_restore(flags);
+
+    return true;
+}
+
+void IRAM_ATTR p4_systimer_periodic_end(void)
+{
+    uint32_t flags;
+
+    flags = p4_systimer_irq_save();
+
+    p4_systimer_stop();
+
+    p4_systimer_irq_restore(flags);
+}
+
+uint32_t IRAM_ATTR p4_systimer_periodic_count(void)
+{
+    return timer_irq_count;
+}
+
+static void IRAM_ATTR p4_systimer_dump_state(
+    const char *label)
+{
+    uint32_t mstatus;
+    uint32_t mcause;
+    uint32_t mintstatus;
+    uint32_t irq = P4_SYSTIMER_TARGET0_IRQ;
+
+    __asm__ volatile ("csrr %0, mstatus"
+                      : "=r"(mstatus));
+
+    __asm__ volatile ("csrr %0, mcause"
+                      : "=r"(mcause));
+
+    __asm__ volatile ("csrr %0, 0x346"
+                      : "=r"(mintstatus));
+
+    esp_rom_printf("\n[REARM] %s\n", label);
+
+    esp_rom_printf(
+        "  CONF        = 0x%08x\n",
+        p4_mmio_read32(P4_SYSTIMER_CONF));
+
+    esp_rom_printf(
+        "  TARGET_CONF = 0x%08x\n",
+        p4_mmio_read32(P4_SYSTIMER_TARGET0_CONF));
+
+    esp_rom_printf(
+        "  TARGET_HI   = 0x%08x\n",
+        p4_mmio_read32(P4_SYSTIMER_TARGET0_HI));
+
+    esp_rom_printf(
+        "  TARGET_LO   = 0x%08x\n",
+        p4_mmio_read32(P4_SYSTIMER_TARGET0_LO));
+
+    esp_rom_printf(
+        "  INT_ENA     = 0x%08x\n",
+        p4_mmio_read32(P4_SYSTIMER_INT_ENA));
+
+    esp_rom_printf(
+        "  INT_RAW     = 0x%08x\n",
+        p4_mmio_read32(P4_SYSTIMER_INT_RAW));
+
+    esp_rom_printf(
+        "  INT_ST      = 0x%08x\n",
+        p4_mmio_read32(P4_SYSTIMER_INT_ST));
+
+    esp_rom_printf(
+        "  CLIC IP=%02x IE=%02x ATTR=%02x CTL=%02x\n",
+        (unsigned)p4_mmio_read8(P4_CLIC_IP(irq)),
+        (unsigned)p4_mmio_read8(P4_CLIC_IE(irq)),
+        (unsigned)p4_mmio_read8(P4_CLIC_ATTR(irq)),
+        (unsigned)p4_mmio_read8(P4_CLIC_CTL(irq)));
+
+    esp_rom_printf(
+        "  CLIC_THRESHOLD = 0x%08x\n",
+        p4_mmio_read32(P4_CLIC_THRESHOLD));
+
+    esp_rom_printf(
+        "  MATRIX      = 0x%08x\n",
+        p4_mmio_read32(
+            P4_INT_MATRIX_REG(
+                P4_SYSTIMER_TARGET0_SOURCE)));
+
+    esp_rom_printf(
+        "  mstatus     = 0x%08x\n", mstatus);
+
+    esp_rom_printf(
+        "  mcause      = 0x%08x\n", mcause);
+
+    esp_rom_printf(
+        "  mintstatus  = 0x%08x\n", mintstatus);
+
+    esp_rom_printf(
+        "  count=%u goal=%u\n",
+        timer_irq_count,
+        timer_irq_goal);
+}
+
+bool IRAM_ATTR p4_systimer_rearm_test(void)
+{
+    static const uint32_t frequencies[] = {
+        100U, 250U, 500U, 1000U, 2000U
+    };
+
+    uint32_t failures = 0;
+    uint32_t total_irqs = 0;
+    uint32_t completed = 0;
+    uint32_t min_irqs = UINT32_MAX;
+    uint32_t max_irqs = 0;
+
+    const uint32_t rounds = 1000U;
+    const uint32_t expected = 10U;
+
+    __asm__ volatile (
+        "csrci mstatus, 8" ::: "memory");
+
+    esp_rom_printf(
+        "\n[REARM-STRESS] Starting %u rounds\n",
+        rounds);
+
+    uint64_t test_start = p4_systimer_read();
+
+    for (uint32_t round = 0; round < rounds; round++) {
+
+        uint32_t hz = frequencies[round % 5U];
+        uint32_t received;
+
+        if (!p4_systimer_periodic_begin(hz)) {
+            failures++;
+            esp_rom_printf(
+                "[REARM-STRESS] BEGIN FAILED round=%u\n",
+                round + 1U);
+            break;
+        }
+
+        uint64_t start = p4_systimer_read();
+
+        __asm__ volatile (
+            "csrsi mstatus, 8" ::: "memory");
+
+        while (timer_irq_count < expected) {
+
+            uint64_t elapsed =
+                (p4_systimer_read_atomic() - start) &
+                P4_SYSTIMER_COUNTER_MASK;
+
+            if (elapsed >= P4_SYSTIMER_FREQ)
+                break;
+        }
+
+        __asm__ volatile (
+            "csrci mstatus, 8" ::: "memory");
+
+        received = timer_irq_count;
+
+        p4_systimer_periodic_end();
+
+        completed++;
+        total_irqs += received;
+
+        if (received < min_irqs)
+            min_irqs = received;
+
+        if (received > max_irqs)
+            max_irqs = received;
+
+        if (received != expected) {
+            failures++;
+
+            esp_rom_printf(
+                "[REARM-STRESS] FAIL "
+                "round=%u hz=%u received=%u expected=%u\n",
+                round + 1U, hz, received, expected);
+
+            p4_systimer_dump_state("STRESS FAILURE");
+
+            break;
+        }
+    }
+
+    uint64_t elapsed =
+        (p4_systimer_read() - test_start) &
+        P4_SYSTIMER_COUNTER_MASK;
+
+    esp_rom_printf(
+        "[REARM-STRESS] Completed=%u/%u\n",
+        completed, rounds);
+
+    esp_rom_printf(
+        "[REARM-STRESS] IRQ total=%u expected=%u\n",
+        total_irqs, rounds * expected);
+
+    esp_rom_printf(
+        "[REARM-STRESS] IRQ min=%u max=%u\n",
+        completed ? min_irqs : 0U, max_irqs);
+
+    esp_rom_printf(
+        "[REARM-STRESS] Elapsed ticks=0x%08x%08x\n",
+        (uint32_t)(elapsed >> 32),
+        (uint32_t)elapsed);
+
+    esp_rom_printf(
+        "[REARM-STRESS] Failures=%u\n",
+        failures);
+
+    bool success =
+        failures == 0 &&
+        completed == rounds &&
+        total_irqs == rounds * expected;
+
+    esp_rom_printf(
+        "[REARM-STRESS] %s\n",
+        success ? "PASS" : "FAIL");
+
+    return success;
+}

@@ -111,5 +111,15 @@ int p4_systimer_set_next_event(uint64_t delta);
 void p4_systimer_cancel_event(void);
 void p4_systimer_oneshot_test(void);
 
+/* Continuous periodic diagnostic interface */
+
+bool p4_systimer_periodic_begin(uint32_t hz);
+
+void p4_systimer_periodic_end(void);
+
+uint32_t p4_systimer_periodic_count(void);
+
+bool p4_systimer_rearm_test(void);
+
 #endif
 
