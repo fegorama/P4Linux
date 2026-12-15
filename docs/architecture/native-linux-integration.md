@@ -22,6 +22,23 @@ missing prompt leaves open which component stopped making progress.
 The [IPC validation record](../validation/esp32p4/phase5-ipc-pipeline.md)
 tracks the controls and the failing workload.
 
+The opt-in IPC diagnostic profile uses the CPU0 Flight Recorder
+writer and RWDT reset export. Its pre-stack marker covers selected
+producer read ECALLs after the user stack pointer is saved through
+kernel TP and before the kernel stack is loaded. On-board retention
+passed in the held-word control and the normal-mode 64 KiB
+completion check. The intermittent IPC stall remains open.
+[Diagnostic validation](../validation/esp32p4/phase5-ipc-retained-trace.md#pre-stack-completion-repeat--2026-12-12)
+
+The optional LP observer uses a separate retained SRAM allocation
+and reads CPU0 observation registers after the recorder ARM event.
+ESP-IDF starts it before handoff. Its LP program and UART recovery
+are diagnostic features. The standalone observer and the corrected
+native Linux reset-boundary capture passed their physical controls.
+The observer captured the CPU0 PC at a read ECALL in three physical
+IPC stalls. The capture leaves exception delivery unresolved.
+[LP observer scope and results](../validation/esp32p4/ipc-lp-observer.md)
+
 The [kernel patch series](../../patches/linux/esp32p4/README.md) captures
 the diagnostic baseline, including pre-existing wait and exit logging,
 nofault diagnostics and timer diagnostics. Console logging changes

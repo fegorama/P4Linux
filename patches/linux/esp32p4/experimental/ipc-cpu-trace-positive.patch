@@ -1,0 +1,347 @@
+diff --git a/arch/riscv/Kconfig b/arch/riscv/Kconfig
+--- a/arch/riscv/Kconfig
++++ b/arch/riscv/Kconfig
+@@ -1387,3 +1387,10 @@
+ 	  LP RAM area. Use only with the diagnostic loader that reserves
+ 	  and exports this buffer. The RWDT deadline is explicitly armed
+ 	  through /proc/p4_ipc_trace.
++
++config ESP32P4_IPC_CPU_TRACE
++	bool "ESP32-P4 instruction trace positive IPC control"
++	depends on ESP32P4_IPC_TRACE && !SMP && !MMU
++	help
++	  Capture one known BusyBox read or ioctl ECALL on CPU0.
++	  Enable only in the experimental native IPC diagnostic image.
+diff --git a/arch/riscv/kernel/esp32p4_ipc_trace.c b/arch/riscv/kernel/esp32p4_ipc_trace.c
+--- a/arch/riscv/kernel/esp32p4_ipc_trace.c
++++ b/arch/riscv/kernel/esp32p4_ipc_trace.c
+@@ -12,6 +12,13 @@
+ #include <linux/sched/task.h>
+ #include <linux/string.h>
+ #include <linux/uaccess.h>
++
++#ifdef CONFIG_ESP32P4_IPC_CPU_TRACE
++#include <linux/iopoll.h>
++#include <linux/sizes.h>
++#include <linux/unaligned.h>
++#include <asm/esp32p4_cache.h>
++#endif
+ 
+ #include <asm/csr.h>
+ #include <asm/ptrace.h>
+@@ -46,6 +53,192 @@
+ static unsigned long producer_read_epc;
+ static bool producer_read_pending;
+ 
++#ifdef CONFIG_ESP32P4_IPC_CPU_TRACE
++/* ESP32-P4 rev. v1.3 TRM, TRACE0 and HP_SYS_CLKRST register blocks. */
++#define P4_TRC_BASE		0x3ff04000UL
++#define P4_TRC_SOC_CLK		((void __iomem *)0x500e6014UL)
++#define P4_TRC_SOC_CLK_BITS	(BIT(11) | BIT(24))
++#define P4_TRC_START		0x00
++#define P4_TRC_END		0x04
++#define P4_TRC_CURSOR		0x08
++#define P4_TRC_UPDATE		0x0c
++#define P4_TRC_FIFO		0x10
++#define P4_TRC_INTR_RAW		0x18
++#define P4_TRC_INTR_ENA		0x14
++#define P4_TRC_INTR_CLR		0x1c
++#define P4_TRC_TRIGGER		0x20
++#define P4_TRC_CONFIG		0x24
++#define P4_TRC_FILTER		0x28
++#define P4_TRC_COMPARATOR	0x30
++#define P4_TRC_PRIMARY		0x34
++#define P4_TRC_SECONDARY	0x38
++#define P4_TRC_RESYNC		0x3c
++#define P4_TRC_CLOCK_GATE	0x44
++#define P4_TRC_ON		BIT(0)
++#define P4_TRC_OFF		BIT(1)
++#define P4_TRC_EMPTY		BIT(0)
++#define P4_TRC_WORK_MASK	GENMASK(2, 1)
++#define P4_TRC_LOSS		GENMASK(1, 0)
++#define P4_TRC_FULL_ADDRESS	BIT(4)
++#define P4_TRC_MATCH_WINDOW	(3U << 16)
++#define P4_TRC_FILTER_COMP	(BIT(0) | BIT(1))
++#define P4_TRC_PSRAM_START	0x48000000UL
++#define P4_TRC_PSRAM_END		0x4a000000UL
++#define P4_TRC_CAPACITY		SZ_4K
++#define P4_TRC_MAGIC		0x43523450U /* P4RC */
++
++enum p4_cpu_trace_role {
++	P4_TRC_NONE,
++	P4_TRC_READ,
++	P4_TRC_IOCTL,
++};
++
++/* Private binary diagnostic ABI. Keep DMA data on separate cache lines. */
++static struct {
++	u32 magic, pid, primary, ecall, secondary, phys, cursor, fifo;
++	u32 interrupts, capacity, syscall, reserved[5];
++	u8 data[P4_TRC_CAPACITY];
++} __aligned(ESP32P4_CACHE_LINE_SIZE) cpu_trace_image;
++static_assert(offsetof(typeof(cpu_trace_image), data) == ESP32P4_CACHE_LINE_SIZE);
++
++static enum p4_cpu_trace_role cpu_trace_role;
++static struct task_struct *cpu_trace_task;
++static bool cpu_trace_running;
++static bool cpu_trace_valid;
++
++static void __iomem *p4_trc_reg(unsigned int offset)
++{
++	return (void __iomem *)(P4_TRC_BASE + offset);
++}
++
++/* Exact BusyBox BFLT text offsets, with opcode and bounds checks. */
++static void p4_cpu_trace_exec(enum p4_cpu_trace_role role,
++			      unsigned long start, unsigned long end)
++{
++	const unsigned long buffer = (unsigned long)cpu_trace_image.data;
++	const unsigned long limit = buffer + P4_TRC_CAPACITY;
++	const unsigned long secondary = (unsigned long)p4_ipc_trace_read_trap;
++	const unsigned int offset = role == P4_TRC_READ ? 0x41fc : 0x3b92;
++	const unsigned int width = role == P4_TRC_READ ? 4 : 2;
++	unsigned long primary, ecall;
++	u32 fifo;
++
++	if (role != cpu_trace_role || cpu_trace_task || csr_read(mhartid) ||
++	    start < P4_TRC_PSRAM_START || end > P4_TRC_PSRAM_END || end <= start ||
++	    end - start < offset + width + sizeof(u32) || (start & 1) ||
++	    buffer < P4_TRC_PSRAM_START || limit > P4_TRC_PSRAM_END)
++		return;
++
++	primary = start + offset;
++	ecall = primary + width;
++	if (get_unaligned_le32((const void *)ecall) != 0x00000073 ||
++	    (role == P4_TRC_READ ?
++	     get_unaligned_le32((const void *)primary) != 0x03f00893 :
++	     get_unaligned_le16((const void *)primary) != 0x48f5))
++		return;
++
++	memset(cpu_trace_image.data, 0, P4_TRC_CAPACITY);
++	esp32p4_flush_icache_range(buffer, limit);
++	writel(readl(P4_TRC_SOC_CLK) | P4_TRC_SOC_CLK_BITS, P4_TRC_SOC_CLK);
++	if ((readl(P4_TRC_SOC_CLK) & P4_TRC_SOC_CLK_BITS) != P4_TRC_SOC_CLK_BITS)
++		return;
++	writel(BIT(0), p4_trc_reg(P4_TRC_CLOCK_GATE));
++	writel(P4_TRC_OFF, p4_trc_reg(P4_TRC_TRIGGER));
++	if (readl_poll_timeout_atomic(p4_trc_reg(P4_TRC_FIFO), fifo,
++				      fifo & P4_TRC_EMPTY, 1, 1000))
++		return;
++
++	writel(0, p4_trc_reg(P4_TRC_INTR_ENA));
++	writel(P4_TRC_LOSS, p4_trc_reg(P4_TRC_INTR_CLR));
++	writel(P4_TRC_FULL_ADDRESS, p4_trc_reg(P4_TRC_CONFIG));
++	writel(0, p4_trc_reg(P4_TRC_RESYNC));
++	writel(buffer, p4_trc_reg(P4_TRC_START));
++	writel(limit - sizeof(u32), p4_trc_reg(P4_TRC_END));
++	writel(BIT(0), p4_trc_reg(P4_TRC_UPDATE));
++	writel(primary, p4_trc_reg(P4_TRC_PRIMARY));
++	writel(secondary, p4_trc_reg(P4_TRC_SECONDARY));
++	writel(P4_TRC_MATCH_WINDOW, p4_trc_reg(P4_TRC_COMPARATOR));
++	writel(P4_TRC_FILTER_COMP, p4_trc_reg(P4_TRC_FILTER));
++	if (readl(p4_trc_reg(P4_TRC_START)) != buffer ||
++	    readl(p4_trc_reg(P4_TRC_END)) != limit - sizeof(u32) ||
++	    readl(p4_trc_reg(P4_TRC_CURSOR)) != buffer ||
++	    readl(p4_trc_reg(P4_TRC_CONFIG)) != P4_TRC_FULL_ADDRESS ||
++	    readl(p4_trc_reg(P4_TRC_PRIMARY)) != primary ||
++	    readl(p4_trc_reg(P4_TRC_SECONDARY)) != secondary ||
++	    readl(p4_trc_reg(P4_TRC_COMPARATOR)) != P4_TRC_MATCH_WINDOW ||
++	    readl(p4_trc_reg(P4_TRC_FILTER)) != P4_TRC_FILTER_COMP)
++		return;
++
++	get_task_struct(current);
++	cpu_trace_task = current;
++	cpu_trace_image.pid = task_pid_nr(current);
++	cpu_trace_image.primary = primary;
++	cpu_trace_image.ecall = ecall;
++	cpu_trace_image.secondary = secondary;
++	cpu_trace_image.phys = buffer;
++	cpu_trace_image.capacity = P4_TRC_CAPACITY;
++	cpu_trace_image.syscall = role == P4_TRC_READ ? __NR_read : __NR_ioctl;
++	cpu_trace_running = true;
++	writel(P4_TRC_ON, p4_trc_reg(P4_TRC_TRIGGER));
++}
++
++/* The ECALL hook and the stop command run on CPU0 with local IRQs off. */
++static void p4_cpu_trace_stop(bool matched)
++{
++	u32 fifo, cursor, interrupts;
++	int result;
++
++	if (!cpu_trace_running)
++		return;
++
++	writel(P4_TRC_OFF, p4_trc_reg(P4_TRC_TRIGGER));
++	result = readl_poll_timeout_atomic(p4_trc_reg(P4_TRC_FIFO), fifo,
++			(fifo & (P4_TRC_EMPTY | P4_TRC_WORK_MASK)) == P4_TRC_EMPTY,
++			1, 1000);
++	cpu_trace_running = false;
++	cursor = readl(p4_trc_reg(P4_TRC_CURSOR));
++	interrupts = readl(p4_trc_reg(P4_TRC_INTR_RAW));
++	if (!matched || result || interrupts & P4_TRC_LOSS ||
++	    cursor <= cpu_trace_image.phys || cursor & (sizeof(u32) - 1) ||
++	    cursor >= cpu_trace_image.phys + P4_TRC_CAPACITY)
++		return;
++
++	cpu_trace_image.magic = P4_TRC_MAGIC;
++	cpu_trace_image.cursor = cursor;
++	cpu_trace_image.fifo = fifo;
++	cpu_trace_image.interrupts = interrupts;
++	cpu_trace_valid = true;
++}
++
++static ssize_t p4_cpu_trace_read(struct file *file, char __user *output,
++				 size_t count, loff_t *offset)
++{
++	const unsigned long buffer = (unsigned long)cpu_trace_image.data;
++	ssize_t result;
++
++	if (!capable(CAP_SYS_ADMIN))
++		return -EPERM;
++
++	mutex_lock(&control_lock);
++	if (armed)
++		result = -EBUSY;
++	else if (!cpu_trace_valid)
++		result = -ENODATA;
++	else {
++		/* The CPU has not dirtied these lines since programming TRACE. */
++		esp32p4_flush_icache_range(buffer, buffer + P4_TRC_CAPACITY);
++		result = simple_read_from_buffer(output, count, offset,
++						 &cpu_trace_image, sizeof(cpu_trace_image));
++	}
++	mutex_unlock(&control_lock);
++	return result;
++}
++
++static const struct proc_ops p4_cpu_trace_ops = {
++	.proc_read = p4_cpu_trace_read,
++};
++#endif
++
+ /* Assembly stores the entry checkpoint one RV32 word after pending. */
+ static_assert(sizeof(recorder->header.reserved[0]) == 4);
+ static_assert(ARRAY_SIZE(recorder->header.reserved) >= 2);
+@@ -124,12 +317,19 @@
+ 	local_irq_save(flags);
+ 	if (armed) {
+ 		record_event(P4_IPC_FLAT_TEXT, start, task_pid_nr(current), end);
+-		if (!strcmp(filename, "/usr/bin/head"))
++		if (!strcmp(filename, "/usr/bin/head")) {
+ 			record_event(P4_IPC_FLAT_PRODUCER, start,
+ 				     task_pid_nr(current), end);
+-		else if (!strcmp(filename, "/usr/bin/wc"))
++#ifdef CONFIG_ESP32P4_IPC_CPU_TRACE
++			p4_cpu_trace_exec(P4_TRC_READ, start, end);
++#endif
++		} else if (!strcmp(filename, "/usr/bin/wc")) {
+ 			record_event(P4_IPC_FLAT_CONSUMER, start,
+ 				     task_pid_nr(current), end);
++#ifdef CONFIG_ESP32P4_IPC_CPU_TRACE
++			p4_cpu_trace_exec(P4_TRC_IOCTL, start, end);
++#endif
++		}
+ 		current->thread.ipc_flat_generation = recorder->header.generation;
+ 	}
+ 	local_irq_restore(flags);
+@@ -182,6 +382,11 @@
+ /* Called before the user ECALL handler advances EPC or enables IRQs. */
+ void p4_ipc_trace_read_trap(const struct pt_regs *regs)
+ {
++#ifdef CONFIG_ESP32P4_IPC_CPU_TRACE
++	if (cpu_trace_running && current == cpu_trace_task &&
++	    regs->epc == cpu_trace_image.ecall && regs->a7 == cpu_trace_image.syscall)
++		p4_cpu_trace_stop(true);
++#endif
+ 	if (!armed || current != producer || regs->a7 != __NR_read)
+ 		return;
+ 
+@@ -213,10 +418,14 @@
+ 			       size_t count, loff_t *offset)
+ {
+ 	struct task_struct *released = NULL;
+-	char command[6];
++	char command[8];
+ 	unsigned long flags;
+ 	u32 generation;
++	bool valid;
+ 	int result = 0;
++#ifdef CONFIG_ESP32P4_IPC_CPU_TRACE
++	enum p4_cpu_trace_role next_role = P4_TRC_NONE;
++#endif
+ 
+ 	if (!capable(CAP_SYS_ADMIN))
+ 		return -EPERM;
+@@ -226,8 +435,16 @@
+ 		return -EFAULT;
+ 	command[count] = '\0';
+ 	strim(command);
+-	if (strcmp(command, "arm") && strcmp(command, "hold") &&
+-	    strcmp(command, "stop"))
++	valid = !strcmp(command, "arm") || !strcmp(command, "hold") ||
++		!strcmp(command, "stop");
++#ifdef CONFIG_ESP32P4_IPC_CPU_TRACE
++	if (!strcmp(command, "read"))
++		next_role = P4_TRC_READ;
++	else if (!strcmp(command, "ioctl"))
++		next_role = P4_TRC_IOCTL;
++	valid |= next_role != P4_TRC_NONE;
++#endif
++	if (!valid)
+ 		return -EINVAL;
+ 
+ 	mutex_lock(&control_lock);
+@@ -253,6 +470,10 @@
+ 			result = -EIO;
+ 			goto out;
+ 		}
++#ifdef CONFIG_ESP32P4_IPC_CPU_TRACE
++		cpu_trace_valid = false;
++		cpu_trace_role = next_role;
++#endif
+ 		WRITE_ONCE(armed, true);
+ 	} else if (armed) {
+ 		if (!p4_rwdt_set(false)) {
+@@ -261,6 +482,10 @@
+ 		}
+ 		record_event(P4_IPC_STOP, (unsigned long)p4_trace_control,
+ 			     task_pid_nr(current), 0);
++#ifdef CONFIG_ESP32P4_IPC_CPU_TRACE
++		p4_cpu_trace_stop(false);
++		cpu_trace_role = P4_TRC_NONE;
++#endif
+ 		WRITE_ONCE(armed, false);
+ 		released = producer;
+ 		if (released) {
+@@ -270,6 +495,12 @@
+ 	}
+ out:
+ 	local_irq_restore(flags);
++#ifdef CONFIG_ESP32P4_IPC_CPU_TRACE
++	if (!armed && cpu_trace_task) {
++		put_task_struct(cpu_trace_task);
++		cpu_trace_task = NULL;
++	}
++#endif
+ 	if (released)
+ 		put_task_struct(released);
+ 	mutex_unlock(&control_lock);
+@@ -302,7 +533,16 @@
+ 
+ static int __init p4_trace_init(void)
+ {
+-	return proc_create("p4_ipc_trace", 0600, NULL, &p4_trace_ops) ?
+-	       0 : -ENOMEM;
++	struct proc_dir_entry *ipc = proc_create("p4_ipc_trace", 0600, NULL, &p4_trace_ops);
++
++	if (!ipc)
++		return -ENOMEM;
++#ifdef CONFIG_ESP32P4_IPC_CPU_TRACE
++	if (!proc_create("p4_cpu_trace", 0400, NULL, &p4_cpu_trace_ops)) {
++		proc_remove(ipc);
++		return -ENOMEM;
++	}
++#endif
++	return 0;
+ }
+ late_initcall(p4_trace_init);

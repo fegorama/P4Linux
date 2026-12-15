@@ -186,10 +186,9 @@ index f754a60..0c81988 100644
  		/* Also unlocks the rq: */
 diff --git a/arch/riscv/kernel/esp32p4_ipc_trace.c b/arch/riscv/kernel/esp32p4_ipc_trace.c
 new file mode 100644
-index 0000000..7e0a99b
 --- /dev/null
 +++ b/arch/riscv/kernel/esp32p4_ipc_trace.c
-@@ -0,0 +1,178 @@
+@@ -0,0 +1,308 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +
 +#include <linux/capability.h>
@@ -201,10 +200,13 @@ index 0000000..7e0a99b
 +#include <linux/p4_ipc_trace.h>
 +#include <linux/proc_fs.h>
 +#include <linux/sched.h>
++#include <linux/sched/task.h>
 +#include <linux/string.h>
 +#include <linux/uaccess.h>
 +
 +#include <asm/csr.h>
++#include <asm/ptrace.h>
++#include <asm/unistd.h>
 +#include <p4linux/p4fr_core.h>
 +
 +/* ESP-IDF ESP32-P4 lp_wdt_reg.h, reg_base.h and lpwdt_ll.h. */
@@ -228,6 +230,16 @@ index 0000000..7e0a99b
 +static DEFINE_MUTEX(control_lock);
 +static bool armed;
 +static unsigned int timer_samples;
++static struct task_struct *producer;
++static bool hold_pending;
++static bool pending_seen;
++static bool predicate_miss_seen;
++static unsigned long producer_read_epc;
++static bool producer_read_pending;
++
++/* Assembly stores the entry checkpoint one RV32 word after pending. */
++static_assert(sizeof(recorder->header.reserved[0]) == 4);
++static_assert(ARRAY_SIZE(recorder->header.reserved) >= 2);
 +
 +static void __iomem *p4_rwdt_reg(unsigned int offset)
 +{
@@ -261,7 +273,7 @@ index 0000000..7e0a99b
 +	return changed;
 +}
 +
-+static void record_event(enum p4_ipc_event event, u32 pc, u32 arg0, u32 arg1)
++static int record_event(enum p4_ipc_event event, u32 pc, u32 arg0, u32 arg1)
 +{
 +	u32 hi = csr_read(mcycleh);
 +	u32 lo = csr_read(mcycle);
@@ -269,7 +281,7 @@ index 0000000..7e0a99b
 +
 +	if (hi != after)
 +		lo = csr_read(mcycle);
-+	p4fr_record(&capture, lo, after, event, pc, arg0, arg1);
++	return p4fr_record(&capture, lo, after, event, pc, arg0, arg1);
 +}
 +
 +void p4_ipc_trace(enum p4_ipc_event event, u32 arg0, u32 arg1)
@@ -280,15 +292,118 @@ index 0000000..7e0a99b
 +		return;
 +
 +	local_irq_save(flags);
-+	if (armed && (event != P4_IPC_TIMER || !(timer_samples++ & 63)))
++	if (armed && (event != P4_IPC_TIMER || !(timer_samples++ & 63))) {
++		if (event == P4_IPC_WRITE_ENTER && !producer) {
++			get_task_struct(current);
++			producer = current;
++			current_thread_info()->ipc_pending = &recorder->header.reserved[0];
++		}
 +		record_event(event, (unsigned long)__builtin_return_address(0),
 +			     arg0, arg1);
++	}
 +	local_irq_restore(flags);
++}
++
++void p4_ipc_trace_flat_exec(const char *filename,
++			   unsigned long start, unsigned long end)
++{
++	unsigned long flags;
++
++	if (!READ_ONCE(armed))
++		return;
++
++	local_irq_save(flags);
++	if (armed) {
++		record_event(P4_IPC_FLAT_TEXT, start, task_pid_nr(current), end);
++		if (!strcmp(filename, "/usr/bin/head"))
++			record_event(P4_IPC_FLAT_PRODUCER, start,
++				     task_pid_nr(current), end);
++		else if (!strcmp(filename, "/usr/bin/wc"))
++			record_event(P4_IPC_FLAT_CONSUMER, start,
++				     task_pid_nr(current), end);
++		current->thread.ipc_flat_generation = recorder->header.generation;
++	}
++	local_irq_restore(flags);
++}
++
++/* Called with local IRQs off, after the complete frame has been saved. */
++asmlinkage void p4_ipc_trace_entry_frame(const struct pt_regs *regs)
++{
++	volatile u32 *pending = current_thread_info()->ipc_pending;
++	pid_t pid = task_pid_nr(current);
++	bool qualified;
++
++	if (!armed || current != producer || !READ_ONCE(pending[1]))
++		return;
++
++	qualified = regs->cause == EXC_SYSCALL && regs->a7 == __NR_read &&
++		    user_mode(regs);
++	/* Hold mode also records a real non-read ECALL as a control. */
++	if (!qualified && !predicate_miss_seen && producer_read_epc &&
++	    (hold_pending ? (regs->cause == EXC_SYSCALL &&
++			     regs->a7 != __NR_read && user_mode(regs)) :
++			    regs->epc == producer_read_epc)) {
++		if (record_event(P4_IPC_ENTRY_CAUSE, regs->epc,
++				 regs->clic_mcause, regs->status) == P4FR_OK &&
++		    record_event(P4_IPC_ENTRY_SYSCALL, regs->epc,
++				 pid, regs->a7) == P4FR_OK)
++			predicate_miss_seen = true;
++	}
++	WRITE_ONCE(pending[1], 0);
++	asm volatile("fence iorw, iorw" ::: "memory");
++	if (!qualified)
++		return;
++	producer_read_epc = regs->epc;
++
++	if (record_event(P4_IPC_PRODUCER_READ_VECTOR, regs->epc, pid,
++			 regs->status) != P4FR_OK)
++		return;
++	if (READ_ONCE(*pending) == __NR_read) {
++		if (!pending_seen &&
++		    record_event(P4_IPC_PRESTACK_SEEN, regs->epc, pid,
++				 __NR_read) == P4FR_OK)
++			pending_seen = true;
++		if (!hold_pending) {
++			WRITE_ONCE(*pending, 0);
++			asm volatile("fence iorw, iorw" ::: "memory");
++		}
++	}
++}
++
++/* Called before the user ECALL handler advances EPC or enables IRQs. */
++void p4_ipc_trace_read_trap(const struct pt_regs *regs)
++{
++	if (!armed || current != producer || regs->a7 != __NR_read)
++		return;
++
++	producer_read_pending = true;
++	record_event(P4_IPC_PRODUCER_READ_TRAP, regs->epc, task_pid_nr(current),
++		     regs->status);
++}
++
++/* Only the U-mode path in ret_from_exception calls this, with IRQs off. */
++asmlinkage void p4_ipc_trace_user_return(const struct pt_regs *regs)
++{
++	u32 generation = current->thread.ipc_flat_generation;
++
++	if (generation) {
++		current->thread.ipc_flat_generation = 0;
++		if (armed && generation == recorder->header.generation)
++			record_event(P4_IPC_FLAT_USER_RETURN, regs->epc,
++				     task_pid_nr(current), regs->status);
++	}
++
++	if (armed && producer_read_pending && current == producer) {
++		producer_read_pending = false;
++		record_event(P4_IPC_PRODUCER_READ_USER_RETURN, regs->epc,
++			     task_pid_nr(current), regs->status);
++	}
 +}
 +
 +static ssize_t p4_trace_control(struct file *file, const char __user *input,
 +			       size_t count, loff_t *offset)
 +{
++	struct task_struct *released = NULL;
 +	char command[6];
 +	unsigned long flags;
 +	u32 generation;
@@ -302,12 +417,13 @@ index 0000000..7e0a99b
 +		return -EFAULT;
 +	command[count] = '\0';
 +	strim(command);
-+	if (strcmp(command, "arm") && strcmp(command, "stop"))
++	if (strcmp(command, "arm") && strcmp(command, "hold") &&
++	    strcmp(command, "stop"))
 +		return -EINVAL;
 +
 +	mutex_lock(&control_lock);
 +	local_irq_save(flags);
-+	if (!strcmp(command, "arm")) {
++	if (strcmp(command, "stop")) {
 +		if (armed || (readl(p4_rwdt_reg(P4_RWDT_CONFIG)) & P4_RWDT_ENABLE)) {
 +			result = -EBUSY;
 +			goto out;
@@ -316,6 +432,12 @@ index 0000000..7e0a99b
 +			     recorder->header.generation + 1U : 1U;
 +		p4fr_format(&capture, recorder, generation ?: 1U, P4FR_FLAG_MCYCLE64);
 +		timer_samples = 0;
++		/* Format clears both diagnostic words before publication. */
++		pending_seen = false;
++		predicate_miss_seen = false;
++		producer_read_epc = 0;
++		hold_pending = !strcmp(command, "hold");
++		producer_read_pending = false;
 +		record_event(P4_IPC_ARM, (unsigned long)p4_trace_control,
 +			     task_pid_nr(current), P4_RWDT_DEADLINE_TICKS);
 +		if (!p4_rwdt_set(true)) {
@@ -331,9 +453,16 @@ index 0000000..7e0a99b
 +		record_event(P4_IPC_STOP, (unsigned long)p4_trace_control,
 +			     task_pid_nr(current), 0);
 +		WRITE_ONCE(armed, false);
++		released = producer;
++		if (released) {
++			task_thread_info(released)->ipc_pending = NULL;
++			producer = NULL;
++		}
 +	}
 +out:
 +	local_irq_restore(flags);
++	if (released)
++		put_task_struct(released);
 +	mutex_unlock(&control_lock);
 +	if (result)
 +		return result;
@@ -370,14 +499,14 @@ index 0000000..7e0a99b
 +late_initcall(p4_trace_init);
 diff --git a/include/linux/p4_ipc_trace.h b/include/linux/p4_ipc_trace.h
 new file mode 100644
-index 0000000..09ed08a
 --- /dev/null
 +++ b/include/linux/p4_ipc_trace.h
-@@ -0,0 +1,30 @@
+@@ -0,0 +1,52 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +#ifndef _LINUX_P4_IPC_TRACE_H
 +#define _LINUX_P4_IPC_TRACE_H
 +
++#include <linux/linkage.h>
 +#include <linux/types.h>
 +
 +enum p4_ipc_event {
@@ -395,12 +524,179 @@ index 0000000..09ed08a
 +	P4_IPC_TIMER,
 +	P4_IPC_WAIT_CHILD,
 +	P4_IPC_TASK_EXIT,
++	P4_IPC_FLAT_TEXT,
++	P4_IPC_FLAT_USER_RETURN,
++	P4_IPC_PRODUCER_READ_TRAP,
++	P4_IPC_PRODUCER_READ_USER_RETURN,
++	P4_IPC_PRODUCER_READ_VECTOR,
++	P4_IPC_PRESTACK_SEEN,
++	P4_IPC_ENTRY_CAUSE,
++	P4_IPC_ENTRY_SYSCALL,
++	P4_IPC_FLAT_PRODUCER,
++	P4_IPC_FLAT_CONSUMER,
 +};
++
++struct pt_regs;
 +
 +#ifdef CONFIG_ESP32P4_IPC_TRACE
 +void p4_ipc_trace(enum p4_ipc_event event, u32 arg0, u32 arg1);
++
++void p4_ipc_trace_flat_exec(const char *filename,
++			   unsigned long start, unsigned long end);
++asmlinkage void p4_ipc_trace_entry_frame(const struct pt_regs *regs);
++void p4_ipc_trace_read_trap(const struct pt_regs *regs);
++asmlinkage void p4_ipc_trace_user_return(const struct pt_regs *regs);
 +#else
++static inline void p4_ipc_trace_read_trap(const struct pt_regs *regs) {}
++static inline void p4_ipc_trace_flat_exec(const char *filename,
++					     unsigned long start, unsigned long end) {}
 +static inline void p4_ipc_trace(enum p4_ipc_event event, u32 arg0, u32 arg1) {}
 +#endif
 +
 +#endif
+diff --git a/arch/riscv/include/asm/processor.h b/arch/riscv/include/asm/processor.h
+index da54261..7d9ad42 100644
+--- a/arch/riscv/include/asm/processor.h
++++ b/arch/riscv/include/asm/processor.h
+@@ -116,6 +116,9 @@ struct thread_struct {
+ 	struct __riscv_v_ext_state vstate;
+ 	unsigned long align_ctl;
+ 	struct __riscv_v_ext_state kernel_vstate;
++#ifdef CONFIG_ESP32P4_IPC_TRACE
++	u32 ipc_flat_generation;
++#endif
+ #ifdef CONFIG_SMP
+ 	/* Flush the icache on migration */
+ 	bool force_icache_flush;
+diff --git a/arch/riscv/kernel/entry.S b/arch/riscv/kernel/entry.S
+--- a/arch/riscv/kernel/entry.S
++++ b/arch/riscv/kernel/entry.S
+@@ -130,3 +130,28 @@ SYM_CODE_START(handle_exception)
+ .Lsave_context:
+ 	REG_S sp, TASK_TI_USER_SP(tp)
++#ifdef CONFIG_ESP32P4_IPC_TRACE
++	/* Only SP is scratch here. TP addresses thread_info and A7 stays live. */
++	REG_L sp, TASK_TI_IPC_PENDING(tp)
++	beqz sp, .Lskip_ipc_prestack
++	/* Publish progress without clobbering TP or another live register. */
++	sw tp, 4(sp)
++	fence iorw, iorw
++	addi sp, a7, -__NR_read
++	bnez sp, .Lskip_ipc_prestack
++	csrr sp, CSR_CAUSE
++	bltz sp, .Lskip_ipc_prestack
++	/* CLIC puts the exception code in the low 12 bits. */
++	slli sp, sp, 20
++	srli sp, sp, 20
++	addi sp, sp, -EXC_SYSCALL
++	bnez sp, .Lskip_ipc_prestack
++	csrr sp, CSR_STATUS
++	srli sp, sp, 11
++	andi sp, sp, SR_MPP >> 11
++	bnez sp, .Lskip_ipc_prestack
++	REG_L sp, TASK_TI_IPC_PENDING(tp)
++	sw a7, 0(sp)
++	fence iorw, iorw
++.Lskip_ipc_prestack:
++#endif
+ 	REG_L sp, TASK_TI_KERNEL_SP(tp)
+@@ -184,6 +209,15 @@ SYM_CODE_START(handle_exception)
+ 	/* Load the kernel shadow call stack pointer if coming from userspace */
+ 	scs_load_current_if_task_changed s5
+ 
++#ifdef CONFIG_ESP32P4_IPC_TRACE
++	/* The frame, kernel stack, GP and TP are ready with local IRQs off. */
++	REG_L t0, TASK_TI_IPC_PENDING(tp)
++	beqz t0, .Lskip_ipc_entry_frame
++	move a0, sp
++	call p4_ipc_trace_entry_frame
++.Lskip_ipc_entry_frame:
++#endif
++
+ #ifdef CONFIG_RISCV_ISA_V_PREEMPTIVE
+ 	move a0, sp
+ 	call riscv_v_context_nesting_start
+@@ -234,6 +268,12 @@ SYM_CODE_START_NOALIGN(ret_from_exception)
+ #endif
+ 	bnez s0, 1f
+ 
++#ifdef CONFIG_ESP32P4_IPC_TRACE
++	/* Trace the saved frame before CSR_SCRATCH announces a user context. */
++	move a0, sp
++	call p4_ipc_trace_user_return
++#endif
++
+ #ifdef CONFIG_KSTACK_ERASE
+ 	call	stackleak_erase_on_task_stack
+ #endif
+diff --git a/fs/binfmt_flat.c b/fs/binfmt_flat.c
+index b5b5ca1..a59c663 100644
+--- a/fs/binfmt_flat.c
++++ b/fs/binfmt_flat.c
+@@ -32,6 +32,7 @@
+ #include <linux/user.h>
+ #include <linux/slab.h>
+ #include <linux/binfmts.h>
++#include <linux/p4_ipc_trace.h>
+ #include <linux/personality.h>
+ #include <linux/init.h>
+ #include <linux/flat.h>
+@@ -930,6 +931,8 @@ static int load_flat_binary(struct linux_binprm *bprm)
+ 	pr_debug("start_thread(regs=0x%p, entry=0x%lx, start_stack=0x%lx)\n",
+ 		 regs, start_addr, current->mm->start_stack);
+ 	start_thread(regs, start_addr, current->mm->start_stack);
++	p4_ipc_trace_flat_exec(bprm->filename, current->mm->start_code,
++			       current->mm->end_code);
+ 
+ 	return 0;
+ }
+diff --git a/arch/riscv/kernel/traps.c b/arch/riscv/kernel/traps.c
+--- a/arch/riscv/kernel/traps.c
++++ b/arch/riscv/kernel/traps.c
+@@ -22,6 +22,7 @@
+ #include <linux/irq.h>
+ #include <linux/kexec.h>
+ #include <linux/entry-common.h>
++#include <linux/p4_ipc_trace.h>
+ 
+ #include <asm/asm-prototypes.h>
+ #include <asm/bug.h>
+@@ -329,6 +330,7 @@
+ 	if (user_mode(regs)) {
+ 		long syscall = regs->a7;
+ 
++		p4_ipc_trace_read_trap(regs);
+ 		regs->epc += 4;
+ 		regs->orig_a0 = regs->a0;
+ 		regs->a0 = -ENOSYS;
+diff --git a/arch/riscv/include/asm/thread_info.h b/arch/riscv/include/asm/thread_info.h
+--- a/arch/riscv/include/asm/thread_info.h
++++ b/arch/riscv/include/asm/thread_info.h
+@@ -61,3 +61,6 @@ struct thread_info {
+ 	unsigned long		a0, a1, a2;
+ #endif
++#ifdef CONFIG_ESP32P4_IPC_TRACE
++	volatile u32		*ipc_pending;
++#endif
+ };
+diff --git a/arch/riscv/kernel/asm-offsets.c b/arch/riscv/kernel/asm-offsets.c
+--- a/arch/riscv/kernel/asm-offsets.c
++++ b/arch/riscv/kernel/asm-offsets.c
+@@ -42,3 +42,6 @@ void asm_offsets(void)
+ 	OFFSET(TASK_TI_KERNEL_SP, task_struct, thread_info.kernel_sp);
+ 	OFFSET(TASK_TI_USER_SP, task_struct, thread_info.user_sp);
++#ifdef CONFIG_ESP32P4_IPC_TRACE
++	OFFSET(TASK_TI_IPC_PENDING, task_struct, thread_info.ipc_pending);
++#endif
+ #ifdef CONFIG_SHADOW_CALL_STACK
+diff --git a/arch/riscv/kernel/process.c b/arch/riscv/kernel/process.c
+--- a/arch/riscv/kernel/process.c
++++ b/arch/riscv/kernel/process.c
+@@ -206,3 +206,7 @@ int arch_dup_task_struct(struct task_struct *dst, struct task_struct *src)
+ 	fstate_save(src, task_pt_regs(src));
+ 	*dst = *src;
++#ifdef CONFIG_ESP32P4_IPC_TRACE
++	task_thread_info(dst)->ipc_pending = NULL;
++	dst->thread.ipc_flat_generation = 0;
++#endif
+ 	/* clear entire V context, including datap for a new task */

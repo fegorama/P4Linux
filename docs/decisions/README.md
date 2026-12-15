@@ -52,6 +52,10 @@ The [project handover](../../PROJECT_STATUS.md) records DEBUG96 as the latest va
 | [ADR-0016](ADR-0016-production-watchdog.md) | Define production watchdog and reset policy | proposed | not-tested |
 | [ADR-0017](ADR-0017-multicore-support.md) | Define the prerequisites for SMP | proposed | not-tested |
 | [ADR-0018](ADR-0018-ipc-retained-trace.md) | Recover native IPC traces from LP RAM after RWDT | accepted | pass |
+| [ADR-0019](ADR-0019-pre-stack-ipc-marker.md) | Retain a pre-stack IPC trap marker | accepted | pass |
+| [ADR-0020](ADR-0020-ipc-entry-checkpoint.md) | Record selected-task progress before the IPC trap filter | accepted | pass |
+| [ADR-0021](ADR-0021-ipc-vector-instruction-trace.md) | Evaluate hardware instruction trace for the IPC vector prefix | accepted | partial |
+| [ADR-0022](ADR-0022-lp-cpu-observer.md) | Qualify the LP CPU as an independent diagnostic observer | accepted | pass |
 
 ## Owner review queue
 

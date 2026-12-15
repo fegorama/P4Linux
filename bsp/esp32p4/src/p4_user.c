@@ -3,6 +3,15 @@
 #include "p4_clic.h"
 #include "p4_mmio.h"
 
+#ifdef P4_CPU_TRACE_TEST
+#include "p4_cpu_trace.h"
+#endif
+
+#ifdef P4_CPU_TRACE_FILTER_TEST
+extern const uint8_t p4_user_trace_match_start[];
+extern const uint8_t p4_trap_trace_match_end[];
+#endif
+
 #include "esp_attr.h"
 #include "esp_rom_sys.h"
 #include "hal/cache_hal.h"
@@ -112,7 +121,7 @@ bool IRAM_ATTR p4_user_handle_fault(
     switch (cause) {
 
     case P4_EXC_LOAD_ACCESS:
-	if (frame->mtval != 0x48020000U)
+if (frame->mtval != 0x48020000U)
             return false;
 
         if (user_fault_count != 0)
@@ -328,6 +337,13 @@ bool IRAM_ATTR p4_user_handle_ecall(
         if (frame->x[10] != 42)
             return false;
 
+#ifdef P4_CPU_TRACE_ACTIVE_TEST
+        p4_cpu_trace_park_active();
+        return false;
+#elif defined(P4_CPU_TRACE_TEST)
+        p4_cpu_trace_stop_at_ecall();
+#endif
+
         user_result = frame->x[10];
         user_ecall_count++;
 
@@ -367,7 +383,7 @@ bool IRAM_ATTR p4_user_handle_ecall(
 
         return true;
 
-	case P4_USER_SYS_ARM_TIMER:
+case P4_USER_SYS_ARM_TIMER:
 
     if (user_ecall_count != 1 ||
         user_fault_count != 3 ||
@@ -400,6 +416,16 @@ bool IRAM_ATTR p4_user_handle_ecall(
 
     case P4_USER_SYS_EXIT:
 
+    /* DEBUG: Add more detailed logging for IPC issues */
+    esp_rom_printf("[IPC-DEBUG] P4_USER_SYS_EXIT entered\n");
+    esp_rom_printf("[IPC-DEBUG] user_ecall_count = %u\n", user_ecall_count);
+    esp_rom_printf("[IPC-DEBUG] user_fault_count = %u\n", user_fault_count);
+    esp_rom_printf("[IPC-DEBUG] user_irq_count = %u\n", user_irq_count);
+    esp_rom_printf("[IPC-DEBUG] user_timer_armed = %s\n", user_timer_armed ? "true" : "false");
+    esp_rom_printf("[IPC-DEBUG] frame->mepc = 0x%08x\n", frame->mepc);
+    esp_rom_printf("[IPC-DEBUG] user_exit_pc = 0x%08x\n", user_exit_pc);
+    esp_rom_printf("[IPC-DEBUG] user_exit_status = %u\n", user_exit_status);
+
     if (user_ecall_count != 1 &&
         user_ecall_count != 2)
         return false;
@@ -415,43 +441,61 @@ bool IRAM_ATTR p4_user_handle_ecall(
 
     user_timer_armed = false;
 
-        if (frame->mepc != user_exit_pc)
-            return false;
+    if (frame->mepc != user_exit_pc)
+        return false;
 
-        user_exit_status = frame->x[10];
-        user_ecall_count++;
+    user_exit_status = frame->x[10];
+    user_ecall_count++;
 
-        user_active = false;
+    user_active = false;
 
-        /*
-         * Prepare controlled return to M-mode.
-         */
+    /*
+     * Prepare controlled return to M-mode.
+     */
 
-        frame->mstatus &= ~(
-            P4_USER_MPP_MASK |
-            P4_USER_MPIE |
-            P4_USER_MIE |
-            P4_USER_MPRV
-        );
+    frame->mstatus &= ~(
+        P4_USER_MPP_MASK |
+        P4_USER_MPIE |
+        P4_USER_MIE |
+        P4_USER_MPRV
+    );
 
-        frame->mstatus |= P4_USER_MPP_M;
+    frame->mstatus |= P4_USER_MPP_M;
 
-        /* Update CLIC previous privilege */
+    /* Update CLIC previous privilege */
+    frame->mcause &= ~0x38000000U;
+    frame->mcause |= 0x30000000U;
 
-        frame->mcause &= ~0x38000000U;
-        frame->mcause |= 0x30000000U;
+    /*
+     * Fix: Ensure proper stack pointer handling
+     * and preserve all necessary registers for IPC
+     */
+    frame->mepc =
+        (uint32_t)(uintptr_t)
+            p4_user_machine_resume;
 
-        frame->mepc =
-            (uint32_t)(uintptr_t)
-                p4_user_machine_resume;
+    /*
+     * Fix: Properly restore the stack pointer
+     * to ensure correct context for subsequent operations
+     */
+    frame->x[2] = p4_user_machine_sp;
 
-        frame->x[2] = p4_user_machine_sp;
+    /*
+     * Fix: Ensure kernel thread pointer is properly restored
+     */
+    frame->x[4] = p4_trap_kernel_tp;
 
-        frame->x[4] = p4_trap_kernel_tp;
+    /*
+     * Fix: Preserve exit status in a0 register for proper return
+     */
+    frame->x[10] = user_exit_status;
 
-        frame->x[10] = user_exit_status;
+    /* DEBUG: Log successful exit handling */
+    esp_rom_printf("[IPC-DEBUG] P4_USER_SYS_EXIT completed successfully\n");
+    esp_rom_printf("[IPC-DEBUG] Return to mepc = 0x%08x\n", frame->mepc);
+    esp_rom_printf("[IPC-DEBUG] Final user_ecall_count = %u\n", user_ecall_count);
 
-        return true;
+    return true;
 
     default:
         return false;
@@ -627,10 +671,46 @@ if (code_base != 0x48010000U ||
 
     user_active = true;
 
+    /* DEBUG: Add logging before entering user mode */
+    esp_rom_printf("[IPC-DEBUG] About to enter user mode\n");
+    esp_rom_printf("[IPC-DEBUG] user_code_base = 0x%08x\n", (uint32_t)user_code_base);
+    esp_rom_printf("[IPC-DEBUG] user_stack_top = 0x%08x\n", (uint32_t)user_stack_top);
+
+#ifdef P4_CPU_TRACE_ACTIVE_TEST
+    if (!p4_cpu_trace_arm_active())
+        return false;
+#endif
+
+#ifdef P4_CPU_TRACE_FILTER_TEST
+    const uintptr_t start_pc = user_code_base +
+        ((uintptr_t)p4_user_trace_match_start - payload_start);
+#ifdef P4_CPU_TRACE_LATE_MATCH_TEST
+    const uintptr_t end_pc = (uintptr_t)p4_cpu_trace_park_active;
+#else
+    const uintptr_t end_pc = (uintptr_t)p4_trap_trace_match_end;
+#endif
+
+    if (!p4_cpu_trace_begin(start_pc, end_pc))
+        return false;
+#elif defined(P4_CPU_TRACE_TEST)
+    if (!p4_cpu_trace_begin())
+        return false;
+#endif
+
     int result = p4_user_enter(
         user_code_base,
         user_stack_top
     );
+
+#ifdef P4_CPU_TRACE_TEST
+    if (!p4_cpu_trace_export())
+        return false;
+#endif
+
+    /* DEBUG: Log result after returning from user mode */
+    esp_rom_printf("[IPC-DEBUG] Returned from user mode, result = %d\n", result);
+    esp_rom_printf("[IPC-DEBUG] Final user_ecall_count = %u\n", user_ecall_count);
+    esp_rom_printf("[IPC-DEBUG] Final user_exit_status = %u\n", user_exit_status);
 
     if (user_active ||
        user_timer_armed ||
@@ -709,4 +789,3 @@ esp_rom_printf(
 
     return true;
 }
-

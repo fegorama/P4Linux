@@ -1,0 +1,104 @@
+--- a/arch/riscv/kernel/esp32p4_ipc_trace.c
++++ b/arch/riscv/kernel/esp32p4_ipc_trace.c
+@@ -4,6 +4,7 @@
+ #include <linux/init.h>
+ #include <linux/io.h>
+ #include <linux/fs.h>
++#include <linux/hrtimer.h>
+ #include <linux/irqflags.h>
+ #include <linux/mutex.h>
+ #include <linux/p4_ipc_trace.h>
+@@ -25,6 +26,7 @@
+ #endif
+ 
+ #include <asm/csr.h>
++#include <asm/irq_regs.h>
+ #include <asm/ptrace.h>
+ #include <asm/unistd.h>
+ #include <p4linux/p4fr_core.h>
+@@ -48,6 +50,7 @@
+ 	(volatile struct p4fr_buffer *)P4FR_BASE;
+ static struct p4fr_context capture;
+ static DEFINE_MUTEX(control_lock);
++static struct hrtimer ipc_snapshot_timer;
+ static bool armed;
+ static unsigned int timer_samples;
+ static struct task_struct *producer;
+@@ -362,6 +365,16 @@
+ 	return p4fr_record(&capture, lo, after, event, pc, arg0, arg1);
+ }
+ 
++static enum hrtimer_restart p4_ipc_timer_snapshot(struct hrtimer *timer)
++{
++	const struct pt_regs *regs = get_irq_regs();
++
++	if (READ_ONCE(armed))
++		record_event(P4_IPC_TIMER_SNAPSHOT, regs ? regs->epc : 0,
++			     regs ? regs->status : 0, task_pid_nr(current));
++	return HRTIMER_NORESTART;
++}
++
+ static bool p4_ipc_track_software_entry(void)
+ {
+ #ifdef CONFIG_ESP32P4_IPC_CPU_TRACE_RETAINED
+@@ -526,6 +539,7 @@
+ 	unsigned long flags;
+ 	u32 generation;
+ 	bool valid;
++	bool snapshot;
+ 	int result = 0;
+ #ifdef CONFIG_ESP32P4_IPC_CPU_TRACE
+ 	enum p4_cpu_trace_role next_role = P4_TRC_NONE;
+@@ -542,8 +556,9 @@
+ 		return -EFAULT;
+ 	command[count] = '\0';
+ 	strim(command);
++	snapshot = !strcmp(command, "snap");
+ 	valid = !strcmp(command, "arm") || !strcmp(command, "hold") ||
+-		!strcmp(command, "stop");
++		!strcmp(command, "stop") || snapshot;
+ #ifdef CONFIG_ESP32P4_IPC_CPU_TRACE
+ 	if (!strcmp(command, "read"))
+ 		next_role = P4_TRC_READ;
+@@ -594,6 +609,9 @@
+ #endif
+ #endif
+ 		WRITE_ONCE(armed, true);
++		if (snapshot)
++			hrtimer_start(&ipc_snapshot_timer, ms_to_ktime(1000),
++				      HRTIMER_MODE_REL_HARD);
+ 	} else if (armed) {
+ 		if (!p4_rwdt_set(false)) {
+ 			result = -EIO;
+@@ -614,6 +632,8 @@
+ 	}
+ out:
+ 	local_irq_restore(flags);
++	if (!armed)
++		hrtimer_cancel(&ipc_snapshot_timer);
+ #ifdef CONFIG_ESP32P4_IPC_CPU_TRACE
+ 	if (!armed && cpu_trace_task) {
+ 		put_task_struct(cpu_trace_task);
+@@ -652,8 +672,11 @@
+ 
+ static int __init p4_trace_init(void)
+ {
+-	struct proc_dir_entry *ipc = proc_create("p4_ipc_trace", 0600, NULL, &p4_trace_ops);
++	struct proc_dir_entry *ipc;
+ 
++	hrtimer_setup(&ipc_snapshot_timer, p4_ipc_timer_snapshot,
++		      CLOCK_MONOTONIC, HRTIMER_MODE_REL_HARD);
++	ipc = proc_create("p4_ipc_trace", 0600, NULL, &p4_trace_ops);
+ 	if (!ipc)
+ 		return -ENOMEM;
+ #ifdef CONFIG_ESP32P4_IPC_CPU_TRACE
+--- a/include/linux/p4_ipc_trace.h
++++ b/include/linux/p4_ipc_trace.h
+@@ -30,6 +30,7 @@
+ 	P4_IPC_ENTRY_SYSCALL,
+ 	P4_IPC_FLAT_PRODUCER,
+ 	P4_IPC_FLAT_CONSUMER,
++	P4_IPC_TIMER_SNAPSHOT,
+ };
+ 
+ struct pt_regs;

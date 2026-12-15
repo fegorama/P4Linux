@@ -1,0 +1,52 @@
+--- a/arch/riscv/kernel/esp32p4_ipc_trace.c
++++ b/arch/riscv/kernel/esp32p4_ipc_trace.c
+@@ -86,6 +86,8 @@
+ #define P4_TRC_FULL_ADDRESS	BIT(4)
+ #define P4_TRC_MATCH_WINDOW	(3U << 16)
+ #define P4_TRC_FILTER_COMP	(BIT(0) | BIT(1))
++/* ESP32-P4 rev. v1.3 TRM: cycle mode in [25:24], threshold in [23:0]. */
++#define P4_TRC_RESYNC_CYCLES	((3U << 24) | 16U)
+ #define P4_TRC_PSRAM_START	0x48000000UL
+ #define P4_TRC_PSRAM_END		0x4a000000UL
+ #define P4_TRC_CAPACITY		P4_IPC_CPU_TRACE_CAPACITY
+@@ -142,11 +144,13 @@
+ 	const unsigned int offset = read ? 0x41fc : 0x3b92;
+ 	const unsigned int width = read ? 4 : 2;
+ 	unsigned long primary, ecall;
+-	u32 fifo;
++	u32 fifo, resync = 0;
+ 
+ #ifdef CONFIG_ESP32P4_IPC_CPU_TRACE_RETAINED
+-	if (cpu_trace_active)
++	if (cpu_trace_active) {
+ 		capacity = P4_IPC_CPU_TRACE_ACTIVE_CAPACITY;
++		resync = P4_TRC_RESYNC_CYCLES;
++	}
+ #endif
+ 	limit = buffer + capacity;
+ 	if (role != cpu_trace_role || cpu_trace_task || csr_read(mhartid) ||
+@@ -190,7 +194,7 @@
+ 	writel(0, p4_trc_reg(P4_TRC_INTR_ENA));
+ 	writel(P4_TRC_LOSS, p4_trc_reg(P4_TRC_INTR_CLR));
+ 	writel(P4_TRC_FULL_ADDRESS, p4_trc_reg(P4_TRC_CONFIG));
+-	writel(0, p4_trc_reg(P4_TRC_RESYNC));
++	writel(resync, p4_trc_reg(P4_TRC_RESYNC));
+ 	writel(buffer, p4_trc_reg(P4_TRC_START));
+ 	writel(limit - sizeof(u32), p4_trc_reg(P4_TRC_END));
+ 	writel(BIT(0), p4_trc_reg(P4_TRC_UPDATE));
+@@ -202,6 +206,7 @@
+ 	    readl(p4_trc_reg(P4_TRC_END)) != limit - sizeof(u32) ||
+ 	    readl(p4_trc_reg(P4_TRC_CURSOR)) != buffer ||
+ 	    readl(p4_trc_reg(P4_TRC_CONFIG)) != P4_TRC_FULL_ADDRESS ||
++	    readl(p4_trc_reg(P4_TRC_RESYNC)) != resync ||
+ 	    readl(p4_trc_reg(P4_TRC_PRIMARY)) != primary ||
+ 	    readl(p4_trc_reg(P4_TRC_SECONDARY)) != secondary ||
+ 	    readl(p4_trc_reg(P4_TRC_COMPARATOR)) != P4_TRC_MATCH_WINDOW ||
+@@ -219,6 +224,7 @@
+ 	if (cpu_trace_active) {
+ 		cpu_trace_image.header.cursor = buffer;
+ 		cpu_trace_image.header.reserved[0] = recorder->header.generation;
++		cpu_trace_image.header.reserved[2] = resync;
+ 		cpu_trace_image.header.magic = P4_IPC_CPU_TRACE_ACTIVE;
+ 		if (esp32p4_trace_sram_commit())
+ 			return;

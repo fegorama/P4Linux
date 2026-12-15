@@ -204,6 +204,10 @@ p4_user_payload_start:
 
     addi sp, sp, 16
 
+#ifdef P4_CPU_TRACE_FILTER_TEST
+    .global p4_user_trace_match_start
+p4_user_trace_match_start:
+#endif
     li a7, P4_USER_SYS_TEST
 
 p4_user_ecall_test:

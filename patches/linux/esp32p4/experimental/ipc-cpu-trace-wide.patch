@@ -1,0 +1,157 @@
+diff --git a/arch/riscv/kernel/esp32p4_ipc_trace.c b/arch/riscv/kernel/esp32p4_ipc_trace.c
+--- a/arch/riscv/kernel/esp32p4_ipc_trace.c
++++ b/arch/riscv/kernel/esp32p4_ipc_trace.c
+@@ -95,12 +95,17 @@
+ 	P4_TRC_NONE,
+ 	P4_TRC_READ,
+ 	P4_TRC_IOCTL,
++	P4_TRC_CONSUMER_READ,
+ };
+ 
+ /* Private binary diagnostic ABI. Keep DMA data on separate cache lines. */
+ struct p4_cpu_trace_image {
+ 	struct p4_ipc_cpu_trace_header header;
++#ifdef CONFIG_ESP32P4_IPC_CPU_TRACE_RETAINED
++	u8 data[P4_IPC_CPU_TRACE_ACTIVE_CAPACITY];
++#else
+ 	u8 data[P4_TRC_CAPACITY];
++#endif
+ };
+ 
+ #ifdef CONFIG_ESP32P4_IPC_CPU_TRACE_RETAINED
+@@ -130,13 +135,20 @@
+ 			      unsigned long start, unsigned long end)
+ {
+ 	const unsigned long buffer = (unsigned long)cpu_trace_image.data;
+-	const unsigned long limit = buffer + P4_TRC_CAPACITY;
++	unsigned int capacity = P4_TRC_CAPACITY;
++	unsigned long limit;
+ 	unsigned long secondary = (unsigned long)p4_ipc_trace_read_trap;
+-	const unsigned int offset = role == P4_TRC_READ ? 0x41fc : 0x3b92;
+-	const unsigned int width = role == P4_TRC_READ ? 4 : 2;
++	const bool read = role != P4_TRC_IOCTL;
++	const unsigned int offset = read ? 0x41fc : 0x3b92;
++	const unsigned int width = read ? 4 : 2;
+ 	unsigned long primary, ecall;
+ 	u32 fifo;
+ 
++#ifdef CONFIG_ESP32P4_IPC_CPU_TRACE_RETAINED
++	if (cpu_trace_active)
++		capacity = P4_IPC_CPU_TRACE_ACTIVE_CAPACITY;
++#endif
++	limit = buffer + capacity;
+ 	if (role != cpu_trace_role || cpu_trace_task || csr_read(mhartid) ||
+ 	    start < P4_TRC_PSRAM_START || end > P4_TRC_PSRAM_END || end <= start ||
+ 	    end - start < offset + width + sizeof(u32) || (start & 1))
+@@ -149,18 +161,18 @@
+ 	primary = start + offset;
+ 	ecall = primary + width;
+ 	if (get_unaligned_le32((const void *)ecall) != 0x00000073 ||
+-	    (role == P4_TRC_READ ?
++	    (read ?
+ 	     get_unaligned_le32((const void *)primary) != 0x03f00893 :
+ 	     get_unaligned_le16((const void *)primary) != 0x48f5))
+ 		return;
+ 
+ #ifdef CONFIG_ESP32P4_IPC_CPU_TRACE_RETAINED
+-	memset(&cpu_trace_image, 0, sizeof(cpu_trace_image));
+-	if (cpu_trace_active) {
++	memset(&cpu_trace_image.header, 0, sizeof(cpu_trace_image.header));
++	memset(cpu_trace_image.data, cpu_trace_active ? P4_IPC_CPU_TRACE_FILL : 0,
++	       capacity);
++	if (cpu_trace_active)
+ 		secondary = (unsigned long)p4_ipc_cpu_trace_window_end;
+-		memset(cpu_trace_image.data, P4_IPC_CPU_TRACE_FILL, P4_TRC_CAPACITY);
+-	}
+-	if (esp32p4_trace_sram_sync(true))
++	if (esp32p4_trace_sram_sync(true, capacity))
+ 		return;
+ #else
+ 	memset(cpu_trace_image.data, 0, P4_TRC_CAPACITY);
+@@ -201,8 +213,8 @@
+ 	cpu_trace_image.header.ecall = ecall;
+ 	cpu_trace_image.header.secondary = secondary;
+ 	cpu_trace_image.header.phys = buffer;
+-	cpu_trace_image.header.capacity = P4_TRC_CAPACITY;
+-	cpu_trace_image.header.syscall = role == P4_TRC_READ ? __NR_read : __NR_ioctl;
++	cpu_trace_image.header.capacity = capacity;
++	cpu_trace_image.header.syscall = read ? __NR_read : __NR_ioctl;
+ #ifdef CONFIG_ESP32P4_IPC_CPU_TRACE_RETAINED
+ 	if (cpu_trace_active) {
+ 		cpu_trace_image.header.cursor = buffer;
+@@ -274,7 +286,7 @@
+ 		result = -ENODATA;
+ 	else {
+ #ifdef CONFIG_ESP32P4_IPC_CPU_TRACE_RETAINED
+-		if (esp32p4_trace_sram_sync(false)) {
++		if (esp32p4_trace_sram_sync(false, P4_TRC_CAPACITY)) {
+ 			result = -EIO;
+ 			goto out;
+ 		}
+@@ -283,7 +295,7 @@
+ 		esp32p4_flush_icache_range(buffer, buffer + P4_TRC_CAPACITY);
+ #endif
+ 		result = simple_read_from_buffer(output, count, offset,
+-						 &cpu_trace_image, sizeof(cpu_trace_image));
++						 &cpu_trace_image, P4_IPC_CPU_TRACE_SIZE);
+ 	}
+ #ifdef CONFIG_ESP32P4_IPC_CPU_TRACE_RETAINED
+ out:
+@@ -385,7 +397,8 @@
+ 			record_event(P4_IPC_FLAT_CONSUMER, start,
+ 				     task_pid_nr(current), end);
+ #ifdef CONFIG_ESP32P4_IPC_CPU_TRACE
+-			p4_cpu_trace_exec(P4_TRC_IOCTL, start, end);
++			p4_cpu_trace_exec(cpu_trace_role == P4_TRC_CONSUMER_READ ?
++					  P4_TRC_CONSUMER_READ : P4_TRC_IOCTL, start, end);
+ #endif
+ 		}
+ 		current->thread.ipc_flat_generation = recorder->header.generation;
+@@ -522,6 +535,9 @@
+ #ifdef CONFIG_ESP32P4_IPC_CPU_TRACE_RETAINED
+ 	if (!strcmp(command, "read+") || !strcmp(command, "ioctl+")) {
+ 		next_role = command[0] == 'r' ? P4_TRC_READ : P4_TRC_IOCTL;
++		next_active = true;
++	} else if (!strcmp(command, "wcr+")) {
++		next_role = P4_TRC_CONSUMER_READ;
+ 		next_active = true;
+ 	}
+ #endif
+diff --git a/arch/riscv/kernel/esp32p4_cache.c b/arch/riscv/kernel/esp32p4_cache.c
+--- a/arch/riscv/kernel/esp32p4_cache.c
++++ b/arch/riscv/kernel/esp32p4_cache.c
+@@ -130,7 +130,7 @@
+ EXPORT_SYMBOL_GPL(esp32p4_flush_icache_range);
+ 
+ #ifdef CONFIG_ESP32P4_IPC_CPU_TRACE_RETAINED
+-int esp32p4_trace_sram_sync(bool for_device)
++int esp32p4_trace_sram_sync(bool for_device, u32 capacity)
+ {
+     p4_rom_cache_op_t writeback = (p4_rom_cache_op_t)P4_ROM_CACHE_WRITEBACK;
+     p4_rom_cache_op_t invalidate = (p4_rom_cache_op_t)P4_ROM_CACHE_INVALIDATE;
+@@ -141,11 +141,11 @@
+     p4_cache_fence();
+     if (for_device)
+         ret = writeback(P4_CACHE_L1_DCACHE, P4_IPC_CPU_TRACE_BASE,
+-                        P4_IPC_CPU_TRACE_SIZE);
++                        P4_IPC_CPU_TRACE_HEADER_SIZE + capacity);
+     p4_cache_fence();
+     if (!ret)
+         ret = invalidate(P4_CACHE_L1_DCACHE, P4_IPC_CPU_TRACE_DATA,
+-                         P4_IPC_CPU_TRACE_CAPACITY);
++                         capacity);
+     p4_cache_fence();
+     arch_local_irq_restore(flags);
+     return ret;
+diff --git a/arch/riscv/kernel/esp32p4_trace_cache.h b/arch/riscv/kernel/esp32p4_trace_cache.h
+--- a/arch/riscv/kernel/esp32p4_trace_cache.h
++++ b/arch/riscv/kernel/esp32p4_trace_cache.h
+@@ -4,7 +4,7 @@
+ 
+ #include <linux/types.h>
+ 
+-int esp32p4_trace_sram_sync(bool for_device);
++int esp32p4_trace_sram_sync(bool for_device, u32 capacity);
+ int esp32p4_trace_sram_commit(void);
+ 
+ #endif

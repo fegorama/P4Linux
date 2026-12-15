@@ -1,0 +1,211 @@
+--- /dev/null
++++ b/include/linux/p4_ipc_vector.h
+@@ -0,0 +1,15 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef _LINUX_P4_IPC_VECTOR_H
++#define _LINUX_P4_IPC_VECTOR_H
++
++/* Byte offsets relative to the role's ipc_pending pointer. */
++#define P4_VECTOR_EXPECTED 8
++#define P4_VECTOR_ENTERED  12
++#define P4_VECTOR_RETURNED 16
++#define P4_VECTOR_PENDING  20
++#define P4_VECTOR_SAVE_T0  24
++#define P4_VECTOR_SAVE_T1  28
++#define P4_VECTOR_PID     32
++#define P4_VECTOR_STRIDE  36
++
++#endif
+--- a/arch/riscv/kernel/entry.S
++++ b/arch/riscv/kernel/entry.S
+@@ -6,6 +6,7 @@
+ 
+ #include <linux/init.h>
+ #include <linux/linkage.h>
++#include <linux/p4_ipc_vector.h>
+ 
+ #include <asm/alternative-macros.h>
+ #include <asm/asm.h>
+@@ -156,6 +157,29 @@
+ 	REG_L sp, TASK_TI_IPC_PENDING(tp)
+ 	sw a7, 0(sp)
+ 	fence iorw, iorw
++
++	/*
++	 * Both task roles can publish a witness for an exact read ECALL.
++	 * SP is scratch after the incoming SP store. Preserve live T0/T1
++	 * and publish the EPC last, before loading the kernel stack.
++	 */
++	lw sp, P4_VECTOR_EXPECTED(sp)
++	beqz sp, .Lskip_ipc_prestack
++	REG_L sp, TASK_TI_IPC_PENDING(tp)
++	sw t0, P4_VECTOR_SAVE_T0(sp)
++	sw t1, P4_VECTOR_SAVE_T1(sp)
++	lw t0, P4_VECTOR_EXPECTED(sp)
++	csrr t1, CSR_EPC
++	bne t0, t1, .Lrestore_ipc_t1
++	lw t0, P4_VECTOR_ENTERED(sp)
++	addi t0, t0, 1
++	sw t0, P4_VECTOR_ENTERED(sp)
++	fence iorw, iorw
++	sw t1, P4_VECTOR_PENDING(sp)
++	fence iorw, iorw
++.Lrestore_ipc_t1:
++	lw t1, P4_VECTOR_SAVE_T1(sp)
++	lw t0, P4_VECTOR_SAVE_T0(sp)
+ .Lskip_ipc_prestack:
+ #endif
+ 	REG_L sp, TASK_TI_KERNEL_SP(tp)
+--- a/arch/riscv/kernel/esp32p4_ipc_trace.c
++++ b/arch/riscv/kernel/esp32p4_ipc_trace.c
+@@ -8,6 +8,8 @@
+ #include <linux/irqflags.h>
+ #include <linux/mutex.h>
+ #include <linux/p4_ipc_trace.h>
++#include <linux/p4_ipc_vector.h>
++#include <linux/unaligned.h>
+ #include <linux/proc_fs.h>
+ #include <linux/sched.h>
+ #include <linux/sched/task.h>
+@@ -17,7 +19,6 @@
+ #ifdef CONFIG_ESP32P4_IPC_CPU_TRACE
+ #include <linux/iopoll.h>
+ #include <linux/sizes.h>
+-#include <linux/unaligned.h>
+ #include <asm/esp32p4_cache.h>
+ #include <p4linux/p4_ipc_cpu_trace_abi.h>
+ #ifdef CONFIG_ESP32P4_IPC_CPU_TRACE_RETAINED
+@@ -54,6 +55,29 @@
+ static bool armed;
+ static unsigned int timer_samples;
+ static struct task_struct *producer;
++static bool vector_enabled;
++static struct task_struct *vector_tasks[2];
++
++static_assert(2 * P4_VECTOR_STRIDE <= sizeof(recorder->header.reserved));
++
++static void p4_vector_bind(unsigned int role, unsigned long start, unsigned long end)
++{
++	volatile u32 *slot = &recorder->header.reserved[role * (P4_VECTOR_STRIDE / 4)];
++	const unsigned long ecall = start + 0x4200;
++
++	if (!vector_enabled || vector_tasks[role] || end <= start ||
++	    end - start < 0x4204 ||
++	    get_unaligned_le32((const void *)(ecall - 4)) != 0x03f00893 ||
++	    get_unaligned_le32((const void *)ecall) != 0x00000073)
++		return;
++
++	get_task_struct(current);
++	vector_tasks[role] = current;
++	WRITE_ONCE(slot[P4_VECTOR_PID / 4], task_pid_nr(current));
++	WRITE_ONCE(slot[P4_VECTOR_EXPECTED / 4], ecall);
++	asm volatile("fence iorw, iorw" ::: "memory");
++	current_thread_info()->ipc_pending = slot;
++}
+ static bool hold_pending;
+ static bool pending_seen;
+ static bool predicate_miss_seen;
+@@ -398,7 +422,8 @@
+ 		    p4_ipc_track_software_entry()) {
+ 			get_task_struct(current);
+ 			producer = current;
+-			current_thread_info()->ipc_pending = &recorder->header.reserved[0];
++			if (!vector_enabled)
++				current_thread_info()->ipc_pending = &recorder->header.reserved[0];
+ 		}
+ 		record_event(event, (unsigned long)__builtin_return_address(0),
+ 			     arg0, arg1);
+@@ -418,12 +443,14 @@
+ 	if (armed) {
+ 		record_event(P4_IPC_FLAT_TEXT, start, task_pid_nr(current), end);
+ 		if (!strcmp(filename, "/usr/bin/head")) {
++			p4_vector_bind(0, start, end);
+ 			record_event(P4_IPC_FLAT_PRODUCER, start,
+ 				     task_pid_nr(current), end);
+ #ifdef CONFIG_ESP32P4_IPC_CPU_TRACE
+ 			p4_cpu_trace_exec(P4_TRC_READ, start, end);
+ #endif
+ 		} else if (!strcmp(filename, "/usr/bin/wc")) {
++			p4_vector_bind(1, start, end);
+ 			record_event(P4_IPC_FLAT_CONSUMER, start,
+ 				     task_pid_nr(current), end);
+ #ifdef CONFIG_ESP32P4_IPC_CPU_TRACE
+@@ -443,7 +470,7 @@
+ 	pid_t pid = task_pid_nr(current);
+ 	bool qualified;
+ 
+-	if (!armed || current != producer || !READ_ONCE(pending[1]))
++	if (!armed || current != producer || !pending || !READ_ONCE(pending[1]))
+ 		return;
+ 
+ 	qualified = regs->cause == EXC_SYSCALL && regs->a7 == __NR_read &&
+@@ -504,6 +531,15 @@
+ asmlinkage void p4_ipc_trace_user_return(const struct pt_regs *regs)
+ {
+ 	u32 generation = current->thread.ipc_flat_generation;
++	volatile u32 *slot = current_thread_info()->ipc_pending;
++
++	if (vector_enabled && slot && READ_ONCE(slot[P4_VECTOR_PENDING / 4])) {
++		WRITE_ONCE(slot[P4_VECTOR_RETURNED / 4],
++			   READ_ONCE(slot[P4_VECTOR_ENTERED / 4]));
++		asm volatile("fence iorw, iorw" ::: "memory");
++		WRITE_ONCE(slot[P4_VECTOR_PENDING / 4], 0);
++		asm volatile("fence iorw, iorw" ::: "memory");
++	}
+ 
+ #ifdef CONFIG_ESP32P4_IPC_CPU_TRACE_RETAINED
+ 	/* The filter has closed. Keep the encoder armed across RWDT. */
+@@ -539,7 +575,7 @@
+ 	unsigned long flags;
+ 	u32 generation;
+ 	bool valid;
+-	bool snapshot;
++	bool snapshot, vector;
+ 	int result = 0;
+ #ifdef CONFIG_ESP32P4_IPC_CPU_TRACE
+ 	enum p4_cpu_trace_role next_role = P4_TRC_NONE;
+@@ -556,7 +592,8 @@
+ 		return -EFAULT;
+ 	command[count] = '\0';
+ 	strim(command);
+-	snapshot = !strcmp(command, "snap");
++	vector = !strcmp(command, "vector");
++	snapshot = vector || !strcmp(command, "snap");
+ 	valid = !strcmp(command, "arm") || !strcmp(command, "hold") ||
+ 		!strcmp(command, "stop") || snapshot;
+ #ifdef CONFIG_ESP32P4_IPC_CPU_TRACE
+@@ -608,6 +645,7 @@
+ 		cpu_trace_active = next_active;
+ #endif
+ #endif
++		vector_enabled = vector;
+ 		WRITE_ONCE(armed, true);
+ 		if (snapshot)
+ 			hrtimer_start(&ipc_snapshot_timer, ms_to_ktime(1000),
+@@ -624,6 +662,10 @@
+ 		cpu_trace_role = P4_TRC_NONE;
+ #endif
+ 		WRITE_ONCE(armed, false);
++		vector_enabled = false;
++		for (unsigned int role = 0; role < ARRAY_SIZE(vector_tasks); role++)
++			if (vector_tasks[role])
++				task_thread_info(vector_tasks[role])->ipc_pending = NULL;
+ 		released = producer;
+ 		if (released) {
+ 			task_thread_info(released)->ipc_pending = NULL;
+@@ -632,8 +674,14 @@
+ 	}
+ out:
+ 	local_irq_restore(flags);
+-	if (!armed)
++	if (!armed) {
+ 		hrtimer_cancel(&ipc_snapshot_timer);
++		for (unsigned int role = 0; role < ARRAY_SIZE(vector_tasks); role++) {
++			if (vector_tasks[role])
++				put_task_struct(vector_tasks[role]);
++			vector_tasks[role] = NULL;
++		}
++	}
+ #ifdef CONFIG_ESP32P4_IPC_CPU_TRACE
+ 	if (!armed && cpu_trace_task) {
+ 		put_task_struct(cpu_trace_task);

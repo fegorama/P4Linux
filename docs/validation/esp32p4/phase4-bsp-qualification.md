@@ -213,3 +213,96 @@ reset domains, production PMP/watchdog or recorder policy, additional
 peripherals, SMP and Linux runtime integration remain outside this
 qualification. Clock accuracy was assessed against the host within
 the stated tolerance and has no independent instrument calibration.
+
+## U-mode exit regression — 2026-12-12
+
+| Field | Value |
+| --- | --- |
+| Requirement | Verify the normal BSP U-mode return with the owner's local `p4_user_handle_ecall()` change. |
+| Validation class | Physical ESP32-P4 autonomous BSP regression |
+| Environment | ESP32-P4 revision v1.3, CPU0, UART0 at 115200 baud |
+| Source and build | P4Linux `0a1f894` and the archived local `p4_user.diff`. Clean autonomous build with the qualification sdkconfig, ESP-IDF 5.5.1 and GCC 14.2.0. |
+| Evidence | Local archive `backups/bsp-user-exit.wWpf8u/` with candidate hashes, ELF and image checks, linked disassembly, capture and flash logs |
+| Status | PASS for normal U-mode exit |
+
+The build linked the modified handler in an ELF32 RISC-V image.
+The candidate ESP image checksum and validation hash passed. The
+board identity and original partition digests were verified before
+temporarily writing the candidate to the factory partition at
+`0x10000`. The candidate digest matched on the board.
+
+The autonomous UART capture recorded one power-on boot,
+three ECALLs, three denied PMP accesses, one asynchronous IRQ,
+integer and interrupt-level restoration, timer acknowledgement,
+a controlled return to M-mode and exit status zero.
+Both `[USER] SUCCESS` and `[TEST] SUCCESS` were present.
+The bounded SYSTIMER rearm regression completed 1000 rounds with
+10000 IRQs and zero failures.
+
+The payload waits for the SYSTIMER IRQ before issuing its final
+ECALL. See the [early-exit follow-up](#u-mode-early-exit-with-systimer-armed--2026-12-12)
+for the pending-timer case. Rejection of incorrect ECALL sequences
+remains NOT TESTED. This run covers the BSP exit path. Linux IPC
+validation belongs to Phase 5.
+
+The wrapper restored the full factory partition and verified its
+digest alongside the original Linux partition and partition table.
+See `verify-restored.log` and `evidence.sha256` in the archive.
+
+## U-mode early exit with SYSTIMER armed — 2026-12-12
+
+| Field | Value |
+| --- | --- |
+| Requirement | Verify M-mode return and timer cleanup when the U-mode payload exits immediately after arming SYSTIMER. |
+| Validation class | Physical ESP32-P4 autonomous BSP regression |
+| Environment | ESP32-P4 revision v1.3, CPU0, UART0 at 115200 baud |
+| Source and build | P4Linux `0a1f894` and the owner's archived `p4_user-owner.diff`. An isolated payload and result check exercised the owner's unchanged handler. Clean ESP-IDF 5.5.1 build using the previous autonomous configuration. |
+| Evidence | Local archive `backups/bsp-user-early-exit.y4dcu3/` with payload and probe diffs, ELF and image checks, linked instructions, UART and flash logs |
+| Status | M-mode return PASS. Timer cleanup FAIL. |
+
+The linked payload issues the existing exit ECALL with sentinel
+status 73 immediately after the timer-arm ECALL. The M-mode
+observer samples the raw SYSTIMER alarm, delays 15 ms with MIE
+clear and then samples the raw alarm and CLIC pending state.
+It cancels the timer after recording the observations.
+
+| Check | Expected | Observed | Result |
+| --- | --- | --- | --- |
+| Return | Status and return value 73, three ECALLs, three PMP faults and zero delivered IRQs | All matched, including the machine context checks | PASS |
+| Timer cleanup | Armed flag, raw alarm and CLIC pending all clear | Armed flag 1. Raw alarm 0 at return and 1 after the delay. CLIC pending 1 after the delay. | FAIL |
+
+The board printed `[USER-EARLY] cleanup=FAIL` and `[TEST] FAILED`.
+The capture demonstrates that the exit returned before timer
+expiry and left the alarm able to expire afterward. The probe
+kept machine interrupts masked during observation. Delivery of
+the pending IRQ after unmasking was outside this run's scope.
+
+The preceding autonomous SYSTIMER rearm test passed. The wrapper
+restored the original factory partition and verified the factory,
+Linux and partition-table digests against preflight. The wrapper
+preserved the diagnostic failure exit status after restoration.
+
+### Early-exit correction repeat — 2026-12-12
+
+| Field | Value |
+| --- | --- |
+| Requirement | Repeat the armed-timer early-exit test after the owner's correction. |
+| Validation class | Physical ESP32-P4 autonomous BSP regression |
+| Source and build | P4Linux `0a1f894` and the corrected local handler, archived as `p4_user-owner.diff`. The previous isolated diagnostic payload, observer and build configuration were reused for an incremental rebuild. The linked handler calls `p4_systimer_cancel_event()`. |
+| Evidence | Local archive `backups/bsp-user-early-exit-repeat.lbkftm/` |
+| Status | M-mode return PASS. Timer cleanup PASS. |
+
+The same ESP32-P4 revision v1.3 and UART capture procedure were
+used. The controlled return again produced value and status 73,
+three ECALLs, three PMP faults and zero delivered IRQs. The
+software armed flag was zero. The raw alarm was zero at return
+and after 15 ms, and CLIC pending was zero after the delay.
+The loader printed `[USER-EARLY] cleanup=PASS` and
+`[TEST] SUCCESS`. The preceding SYSTIMER rearm test passed.
+Rejection of malformed ECALL sequences and Linux IPC were
+outside the scope of this repeat.
+
+The wrapper exited zero after restoring the original factory
+partition and verifying the factory, Linux and partition-table
+digests. The repeat archive includes `verify-restored.log` and
+`evidence.sha256`.

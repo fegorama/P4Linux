@@ -4,6 +4,9 @@
 #ifdef P4_IPC_RETAINED_TRACE
 #include "ipc_retained_trace.h"
 #endif
+#ifdef P4_IPC_LP_OBSERVER
+#include "ipc_lp_observer.h"
+#endif
 
 #ifdef P4_FLASH_RWDT_BOOT_TRACE
 void p4_flash_rwdt_trace_bsp_entry(void);
@@ -38,6 +41,20 @@ void p4_flash_rwdt_trace_bsp_entry(void);
 #include "p4_systimer.h"
 #include "p4_pmp.h"
 #include "p4_user.h"
+#ifdef P4_CPU_TRACE_RWDT_TEST
+#include "p4_cpu_trace.h"
+#include "rwdt_apb_recovery.h"
+
+void __real_esp_clk_init(void);
+
+void __wrap_esp_clk_init(void)
+{
+    bool restore_gate = p4_rwdt_apb_recover();
+
+    __real_esp_clk_init();
+    p4_rwdt_apb_restore(restore_gate);
+}
+#endif
 #include "p4_flash.h"
 #include "p4_image.h"
 #include "p4_linux.h"
@@ -502,6 +519,18 @@ void IRAM_ATTR start_cpu0(void)
     p4_flash_rwdt_trace_bsp_entry();
 #endif
     loader_disable_watchdog();
+#ifdef P4_IPC_LP_OBSERVER
+    p4_ipc_lp_export();
+#endif
+#ifdef P4_CPU_TRACE_RWDT_TEST
+    const soc_reset_reason_t reset_reason = esp_rom_get_reset_reason(0);
+    if (reset_reason == RESET_REASON_CORE_RWDT) {
+        p4_cpu_trace_read_after_reset();
+        loader_halt();
+    }
+    if (reset_reason != RESET_REASON_CHIP_POWER_ON)
+        loader_fail("Unexpected reset reason in TRACE diagnostic");
+#endif
 #ifdef P4_IPC_RETAINED_TRACE
     if (!p4_ipc_export_retained(rom_saved_pc))
         loader_fail("IPC recorder layout mismatch");
@@ -550,6 +579,11 @@ void IRAM_ATTR start_cpu0(void)
 
     if (!p4_linux_validate())
         loader_fail("Native Linux image validation failed");
+
+#ifdef P4_IPC_LP_OBSERVER
+    if (!p4_ipc_lp_start())
+        loader_fail("IPC LP observer failed to start");
+#endif
 
     esp_rom_printf(
         "[LOADER] Linux images ready in PSRAM\n"
@@ -664,6 +698,10 @@ void IRAM_ATTR start_cpu0(void)
             sizeof(user_code)))
         loader_fail("Native U-mode test failed");
 
+#ifdef P4_CPU_TRACE_RWDT_TEST
+    p4_cpu_trace_reset();
+    loader_fail("TRACE watchdog did not reset the board");
+#endif
 #endif
 
     esp_rom_printf("\n[TEST] SUCCESS\n");

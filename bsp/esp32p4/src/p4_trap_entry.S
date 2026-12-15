@@ -59,6 +59,10 @@ p4_trap_entry:
      * as originating from machine mode.
      */
 
+#ifdef P4_CPU_TRACE_FILTER_TEST
+    .global p4_trap_trace_match_end
+p4_trap_trace_match_end:
+#endif
     csrw mscratch, zero
 
 .Ltrap_save_context:

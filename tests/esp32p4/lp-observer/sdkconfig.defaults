@@ -1,0 +1,15 @@
+CONFIG_BOOTLOADER_CUSTOM_RESERVE_RTC=y
+CONFIG_BOOTLOADER_CUSTOM_RESERVE_RTC_SIZE=0x2100
+CONFIG_ULP_COPROC_ENABLED=y
+CONFIG_ULP_COPROC_TYPE_LP_CORE=y
+CONFIG_ULP_COPROC_RESERVE_MEM=4096
+# Keep LP faults in the retained observer record for the UART0 recovery path.
+# CONFIG_ULP_PANIC_OUTPUT_ENABLE is not set
+CONFIG_FREERTOS_UNICORE=y
+CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y
+CONFIG_PARTITION_TABLE_CUSTOM=y
+CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="../../../bootloader/esp32p4/partitions.csv"
+# CPU0 intentionally runs with interrupts masked until the diagnostic RWDT.
+# The SDK's interrupt and task watchdogs would preempt that deliberate reset.
+# CONFIG_ESP_INT_WDT is not set
+# CONFIG_ESP_TASK_WDT_INIT is not set

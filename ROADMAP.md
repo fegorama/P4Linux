@@ -72,7 +72,8 @@ Status is based on the [QEMU evidence](docs/validation/qemu/README.md), [physica
 ## Phase 5: Linux Kernel Integration
 
 - **Objective** — Connect ESP32-P4 boot, IRQ, time and memory support to Linux without regressing virt.
-- **Status** — Active. Periodic and one-shot clockevent qualification passed for scoped hardware workloads. Retained tracing now captures the native IPC stall, which remains open. Next, record the consumer BFLT text bounds and first return-to-U-mode context. Sustained clockevent validation remains open. [Clockevent validation](docs/validation/esp32p4/phase5-linux-systimer.md) · [Retained IPC evidence](docs/validation/esp32p4/phase5-ipc-retained-trace.md)
+- **Status** — Active. Periodic and one-shot clockevent qualification passed for scoped hardware workloads. The IPC stall reproduced with both `wc` and `dd` consumers. The pre-stack marker passed the controlled reset and the 64 KiB completion check. The IPC cause and sustained clockevent validation remain open. [Clockevent validation](docs/validation/esp32p4/phase5-linux-systimer.md) · [IPC entry evidence](docs/validation/esp32p4/phase5-ipc-retained-trace.md#pre-stack-completion-repeat--2026-12-12)
+- **Next IPC validation gate** — A temporary 44-slot LP profile stopped TRACE after ten stable producer-EPC samples at sequence 16 in one stalled 64 KiB run; its 16 KiB copy and checksum passed offline recovery after correcting a host wrap-inference error. A second 64 KiB run completed and exercised the deadline fallback instead. One-byte consumer TRACE coverage passed on a repeat with the identical binary, while the first control had no decoded trap. The stopped stalled trace held a consumer prefix but no attributable producer prefix. Same-profile producer TRACE positive coverage and an unambiguous wrap witness are required before attributing the final stalled ECALL. The IPC cause remains inconclusive. [Stable-stop evidence](docs/validation/esp32p4/ipc-trace-cause.md#native-stable-producer-pc-lp-stop-2026-12-15)
 - **Prerequisites** — Validated bootstrap components and board-specific kernel configuration.
 - **Technical tasks** — Maintain DTS, machine entry, IRQ-domain routing, SYSTIMER and early console. Qualify periodic and one-shot behavior.
 - **Deliverables** — Native platform configuration and cumulative kernel changes supporting the v0.16–v0.20 milestones.
@@ -80,7 +81,7 @@ Status is based on the [QEMU evidence](docs/validation/qemu/README.md), [physica
 - **Validation requirements** — Verify binary and DTB, test Linux IRQs and event modes on hardware, and rerun QEMU.
 - **Dependencies** — Phases 2 and 4, P4IMG and Linux RISC-V platform drivers.
 - **Known risks** — Incremental builds, divergence between trees and unresolved Linux timer edge cases.
-- **Related ADRs** — [ADR-0002](docs/decisions/ADR-0002-linux-6-18-baseline.md), [ADR-0003](docs/decisions/ADR-0003-p4img-psram-handoff.md), [ADR-0004](docs/decisions/ADR-0004-native-clic.md), [ADR-0005](docs/decisions/ADR-0005-systimer-baseline.md), [ADR-0018](docs/decisions/ADR-0018-ipc-retained-trace.md)
+- **Related ADRs** — [ADR-0002](docs/decisions/ADR-0002-linux-6-18-baseline.md), [ADR-0003](docs/decisions/ADR-0003-p4img-psram-handoff.md), [ADR-0004](docs/decisions/ADR-0004-native-clic.md), [ADR-0005](docs/decisions/ADR-0005-systimer-baseline.md), [ADR-0018](docs/decisions/ADR-0018-ipc-retained-trace.md), [ADR-0022](docs/decisions/ADR-0022-lp-cpu-observer.md)
 
 ## Phase 6: First Native Linux Boot
 

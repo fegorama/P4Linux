@@ -1,0 +1,29 @@
+--- a/arch/riscv/kernel/esp32p4_ipc_trace.c
++++ b/arch/riscv/kernel/esp32p4_ipc_trace.c
+@@ -356,6 +356,16 @@
+ 	return p4fr_record(&capture, lo, after, event, pc, arg0, arg1);
+ }
+ 
++static bool p4_ipc_track_software_entry(void)
++{
++#ifdef CONFIG_ESP32P4_IPC_CPU_TRACE_RETAINED
++	/* Per-entry recorder CRCs can exhaust the active hardware trace. */
++	return !cpu_trace_active;
++#else
++	return true;
++#endif
++}
++
+ void p4_ipc_trace(enum p4_ipc_event event, u32 arg0, u32 arg1)
+ {
+ 	unsigned long flags;
+@@ -365,7 +375,8 @@
+ 
+ 	local_irq_save(flags);
+ 	if (armed && (event != P4_IPC_TIMER || !(timer_samples++ & 63))) {
+-		if (event == P4_IPC_WRITE_ENTER && !producer) {
++		if (event == P4_IPC_WRITE_ENTER && !producer &&
++		    p4_ipc_track_software_entry()) {
+ 			get_task_struct(current);
+ 			producer = current;
+ 			current_thread_info()->ipc_pending = &recorder->header.reserved[0];

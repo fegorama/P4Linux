@@ -1,0 +1,250 @@
+diff --git a/arch/riscv/Kconfig b/arch/riscv/Kconfig
+--- a/arch/riscv/Kconfig
++++ b/arch/riscv/Kconfig
+@@ -1394,3 +1394,10 @@
+ 	help
+ 	  Capture one known BusyBox read or ioctl ECALL on CPU0.
+ 	  Enable only in the experimental native IPC diagnostic image.
++
++config ESP32P4_IPC_CPU_TRACE_RETAINED
++	bool "Retain a stopped ESP32-P4 Linux TRACE capture across RWDT"
++	depends on ESP32P4_IPC_CPU_TRACE
++	help
++	  Use the reserved internal SRAM buffer shared with the
++	  diagnostic recovery loader. Validate a stopped capture first.
+diff --git a/arch/riscv/kernel/esp32p4_cache.c b/arch/riscv/kernel/esp32p4_cache.c
+--- a/arch/riscv/kernel/esp32p4_cache.c
++++ b/arch/riscv/kernel/esp32p4_cache.c
+@@ -15,6 +15,11 @@
+ 
+ #include <asm/irqflags.h>
+ #include <asm/esp32p4_cache.h>
++
++#ifdef CONFIG_ESP32P4_IPC_CPU_TRACE_RETAINED
++#include <p4linux/p4_ipc_cpu_trace_abi.h>
++#include "esp32p4_trace_cache.h"
++#endif
+ 
+ #define P4_PSRAM_START          0x48000000UL
+ #define P4_PSRAM_END            0x4a000000UL
+@@ -123,3 +128,39 @@
+ }
+ 
+ EXPORT_SYMBOL_GPL(esp32p4_flush_icache_range);
++
++#ifdef CONFIG_ESP32P4_IPC_CPU_TRACE_RETAINED
++int esp32p4_trace_sram_sync(bool for_device)
++{
++    p4_rom_cache_op_t writeback = (p4_rom_cache_op_t)P4_ROM_CACHE_WRITEBACK;
++    p4_rom_cache_op_t invalidate = (p4_rom_cache_op_t)P4_ROM_CACHE_INVALIDATE;
++    unsigned long flags = arch_local_irq_save();
++    int ret = 0;
++
++    /* The IDF maps internal SRAM to L1. Leave the external-memory L2 alone. */
++    p4_cache_fence();
++    if (for_device)
++        ret = writeback(P4_CACHE_L1_DCACHE, P4_IPC_CPU_TRACE_BASE,
++                        P4_IPC_CPU_TRACE_SIZE);
++    p4_cache_fence();
++    if (!ret)
++        ret = invalidate(P4_CACHE_L1_DCACHE, P4_IPC_CPU_TRACE_DATA,
++                         P4_IPC_CPU_TRACE_CAPACITY);
++    p4_cache_fence();
++    arch_local_irq_restore(flags);
++    return ret;
++}
++
++/* Called from the selected trap with local IRQs off. */
++int esp32p4_trace_sram_commit(void)
++{
++    p4_rom_cache_op_t writeback = (p4_rom_cache_op_t)P4_ROM_CACHE_WRITEBACK;
++    int ret;
++
++    p4_cache_fence();
++    ret = writeback(P4_CACHE_L1_DCACHE, P4_IPC_CPU_TRACE_BASE,
++                    P4_IPC_CPU_TRACE_HEADER_SIZE);
++    p4_cache_fence();
++    return ret;
++}
++#endif
+diff --git a/arch/riscv/kernel/esp32p4_ipc_trace.c b/arch/riscv/kernel/esp32p4_ipc_trace.c
+--- a/arch/riscv/kernel/esp32p4_ipc_trace.c
++++ b/arch/riscv/kernel/esp32p4_ipc_trace.c
+@@ -18,6 +18,10 @@
+ #include <linux/sizes.h>
+ #include <linux/unaligned.h>
+ #include <asm/esp32p4_cache.h>
++#include <p4linux/p4_ipc_cpu_trace_abi.h>
++#ifdef CONFIG_ESP32P4_IPC_CPU_TRACE_RETAINED
++#include "esp32p4_trace_cache.h"
++#endif
+ #endif
+ 
+ #include <asm/csr.h>
+@@ -84,8 +88,8 @@
+ #define P4_TRC_FILTER_COMP	(BIT(0) | BIT(1))
+ #define P4_TRC_PSRAM_START	0x48000000UL
+ #define P4_TRC_PSRAM_END		0x4a000000UL
+-#define P4_TRC_CAPACITY		SZ_4K
+-#define P4_TRC_MAGIC		0x43523450U /* P4RC */
++#define P4_TRC_CAPACITY		P4_IPC_CPU_TRACE_CAPACITY
++#define P4_TRC_MAGIC		P4_IPC_CPU_TRACE_MAGIC
+ 
+ enum p4_cpu_trace_role {
+ 	P4_TRC_NONE,
+@@ -94,11 +98,17 @@
+ };
+ 
+ /* Private binary diagnostic ABI. Keep DMA data on separate cache lines. */
+-static struct {
+-	u32 magic, pid, primary, ecall, secondary, phys, cursor, fifo;
+-	u32 interrupts, capacity, syscall, reserved[5];
++struct p4_cpu_trace_image {
++	struct p4_ipc_cpu_trace_header header;
+ 	u8 data[P4_TRC_CAPACITY];
+-} __aligned(ESP32P4_CACHE_LINE_SIZE) cpu_trace_image;
++};
++
++#ifdef CONFIG_ESP32P4_IPC_CPU_TRACE_RETAINED
++#define cpu_trace_image (*(struct p4_cpu_trace_image *)P4_IPC_CPU_TRACE_BASE)
++static_assert(P4_IPC_CPU_TRACE_BASE % ESP32P4_CACHE_LINE_SIZE == 0);
++#else
++static struct p4_cpu_trace_image cpu_trace_image __aligned(ESP32P4_CACHE_LINE_SIZE);
++#endif
+ static_assert(offsetof(typeof(cpu_trace_image), data) == ESP32P4_CACHE_LINE_SIZE);
+ 
+ static enum p4_cpu_trace_role cpu_trace_role;
+@@ -125,9 +135,12 @@
+ 
+ 	if (role != cpu_trace_role || cpu_trace_task || csr_read(mhartid) ||
+ 	    start < P4_TRC_PSRAM_START || end > P4_TRC_PSRAM_END || end <= start ||
+-	    end - start < offset + width + sizeof(u32) || (start & 1) ||
+-	    buffer < P4_TRC_PSRAM_START || limit > P4_TRC_PSRAM_END)
+-		return;
++	    end - start < offset + width + sizeof(u32) || (start & 1))
++		return;
++#ifndef CONFIG_ESP32P4_IPC_CPU_TRACE_RETAINED
++	if (buffer < P4_TRC_PSRAM_START || limit > P4_TRC_PSRAM_END)
++		return;
++#endif
+ 
+ 	primary = start + offset;
+ 	ecall = primary + width;
+@@ -137,8 +150,14 @@
+ 	     get_unaligned_le16((const void *)primary) != 0x48f5))
+ 		return;
+ 
++#ifdef CONFIG_ESP32P4_IPC_CPU_TRACE_RETAINED
++	memset(&cpu_trace_image, 0, sizeof(cpu_trace_image));
++	if (esp32p4_trace_sram_sync(true))
++		return;
++#else
+ 	memset(cpu_trace_image.data, 0, P4_TRC_CAPACITY);
+ 	esp32p4_flush_icache_range(buffer, limit);
++#endif
+ 	writel(readl(P4_TRC_SOC_CLK) | P4_TRC_SOC_CLK_BITS, P4_TRC_SOC_CLK);
+ 	if ((readl(P4_TRC_SOC_CLK) & P4_TRC_SOC_CLK_BITS) != P4_TRC_SOC_CLK_BITS)
+ 		return;
+@@ -171,13 +190,13 @@
+ 
+ 	get_task_struct(current);
+ 	cpu_trace_task = current;
+-	cpu_trace_image.pid = task_pid_nr(current);
+-	cpu_trace_image.primary = primary;
+-	cpu_trace_image.ecall = ecall;
+-	cpu_trace_image.secondary = secondary;
+-	cpu_trace_image.phys = buffer;
+-	cpu_trace_image.capacity = P4_TRC_CAPACITY;
+-	cpu_trace_image.syscall = role == P4_TRC_READ ? __NR_read : __NR_ioctl;
++	cpu_trace_image.header.pid = task_pid_nr(current);
++	cpu_trace_image.header.primary = primary;
++	cpu_trace_image.header.ecall = ecall;
++	cpu_trace_image.header.secondary = secondary;
++	cpu_trace_image.header.phys = buffer;
++	cpu_trace_image.header.capacity = P4_TRC_CAPACITY;
++	cpu_trace_image.header.syscall = role == P4_TRC_READ ? __NR_read : __NR_ioctl;
+ 	cpu_trace_running = true;
+ 	writel(P4_TRC_ON, p4_trc_reg(P4_TRC_TRIGGER));
+ }
+@@ -199,21 +218,27 @@
+ 	cursor = readl(p4_trc_reg(P4_TRC_CURSOR));
+ 	interrupts = readl(p4_trc_reg(P4_TRC_INTR_RAW));
+ 	if (!matched || result || interrupts & P4_TRC_LOSS ||
+-	    cursor <= cpu_trace_image.phys || cursor & (sizeof(u32) - 1) ||
+-	    cursor >= cpu_trace_image.phys + P4_TRC_CAPACITY)
+-		return;
+-
+-	cpu_trace_image.magic = P4_TRC_MAGIC;
+-	cpu_trace_image.cursor = cursor;
+-	cpu_trace_image.fifo = fifo;
+-	cpu_trace_image.interrupts = interrupts;
++	    cursor <= cpu_trace_image.header.phys || cursor & (sizeof(u32) - 1) ||
++	    cursor >= cpu_trace_image.header.phys + P4_TRC_CAPACITY)
++		return;
++
++	cpu_trace_image.header.magic = P4_TRC_MAGIC;
++	cpu_trace_image.header.cursor = cursor;
++	cpu_trace_image.header.fifo = fifo;
++	cpu_trace_image.header.interrupts = interrupts;
++#ifdef CONFIG_ESP32P4_IPC_CPU_TRACE_RETAINED
++	if (esp32p4_trace_sram_commit())
++		return;
++#endif
+ 	cpu_trace_valid = true;
+ }
+ 
+ static ssize_t p4_cpu_trace_read(struct file *file, char __user *output,
+ 				 size_t count, loff_t *offset)
+ {
++#ifndef CONFIG_ESP32P4_IPC_CPU_TRACE_RETAINED
+ 	const unsigned long buffer = (unsigned long)cpu_trace_image.data;
++#endif
+ 	ssize_t result;
+ 
+ 	if (!capable(CAP_SYS_ADMIN))
+@@ -225,11 +250,21 @@
+ 	else if (!cpu_trace_valid)
+ 		result = -ENODATA;
+ 	else {
++#ifdef CONFIG_ESP32P4_IPC_CPU_TRACE_RETAINED
++		if (esp32p4_trace_sram_sync(false)) {
++			result = -EIO;
++			goto out;
++		}
++#else
+ 		/* The CPU has not dirtied these lines since programming TRACE. */
+ 		esp32p4_flush_icache_range(buffer, buffer + P4_TRC_CAPACITY);
++#endif
+ 		result = simple_read_from_buffer(output, count, offset,
+ 						 &cpu_trace_image, sizeof(cpu_trace_image));
+ 	}
++#ifdef CONFIG_ESP32P4_IPC_CPU_TRACE_RETAINED
++out:
++#endif
+ 	mutex_unlock(&control_lock);
+ 	return result;
+ }
+@@ -384,7 +419,7 @@
+ {
+ #ifdef CONFIG_ESP32P4_IPC_CPU_TRACE
+ 	if (cpu_trace_running && current == cpu_trace_task &&
+-	    regs->epc == cpu_trace_image.ecall && regs->a7 == cpu_trace_image.syscall)
++	    regs->epc == cpu_trace_image.header.ecall && regs->a7 == cpu_trace_image.header.syscall)
+ 		p4_cpu_trace_stop(true);
+ #endif
+ 	if (!armed || current != producer || regs->a7 != __NR_read)
+diff --git a/arch/riscv/kernel/esp32p4_trace_cache.h b/arch/riscv/kernel/esp32p4_trace_cache.h
+new file mode 100644
+--- /dev/null
++++ b/arch/riscv/kernel/esp32p4_trace_cache.h
+@@ -0,0 +1,10 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef _RISCV_ESP32P4_TRACE_CACHE_H
++#define _RISCV_ESP32P4_TRACE_CACHE_H
++
++#include <linux/types.h>
++
++int esp32p4_trace_sram_sync(bool for_device);
++int esp32p4_trace_sram_commit(void);
++
++#endif

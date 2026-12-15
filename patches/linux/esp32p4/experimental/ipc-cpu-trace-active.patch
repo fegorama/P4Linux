@@ -1,0 +1,155 @@
+diff --git a/arch/riscv/kernel/esp32p4_ipc_trace.c b/arch/riscv/kernel/esp32p4_ipc_trace.c
+--- a/arch/riscv/kernel/esp32p4_ipc_trace.c
++++ b/arch/riscv/kernel/esp32p4_ipc_trace.c
+@@ -115,6 +115,10 @@
+ static struct task_struct *cpu_trace_task;
+ static bool cpu_trace_running;
+ static bool cpu_trace_valid;
++#ifdef CONFIG_ESP32P4_IPC_CPU_TRACE_RETAINED
++extern char p4_ipc_cpu_trace_window_end[];
++static bool cpu_trace_active;
++#endif
+ 
+ static void __iomem *p4_trc_reg(unsigned int offset)
+ {
+@@ -127,7 +131,7 @@
+ {
+ 	const unsigned long buffer = (unsigned long)cpu_trace_image.data;
+ 	const unsigned long limit = buffer + P4_TRC_CAPACITY;
+-	const unsigned long secondary = (unsigned long)p4_ipc_trace_read_trap;
++	unsigned long secondary = (unsigned long)p4_ipc_trace_read_trap;
+ 	const unsigned int offset = role == P4_TRC_READ ? 0x41fc : 0x3b92;
+ 	const unsigned int width = role == P4_TRC_READ ? 4 : 2;
+ 	unsigned long primary, ecall;
+@@ -152,6 +156,10 @@
+ 
+ #ifdef CONFIG_ESP32P4_IPC_CPU_TRACE_RETAINED
+ 	memset(&cpu_trace_image, 0, sizeof(cpu_trace_image));
++	if (cpu_trace_active) {
++		secondary = (unsigned long)p4_ipc_cpu_trace_window_end;
++		memset(cpu_trace_image.data, P4_IPC_CPU_TRACE_FILL, P4_TRC_CAPACITY);
++	}
+ 	if (esp32p4_trace_sram_sync(true))
+ 		return;
+ #else
+@@ -188,8 +196,6 @@
+ 	    readl(p4_trc_reg(P4_TRC_FILTER)) != P4_TRC_FILTER_COMP)
+ 		return;
+ 
+-	get_task_struct(current);
+-	cpu_trace_task = current;
+ 	cpu_trace_image.header.pid = task_pid_nr(current);
+ 	cpu_trace_image.header.primary = primary;
+ 	cpu_trace_image.header.ecall = ecall;
+@@ -197,6 +203,17 @@
+ 	cpu_trace_image.header.phys = buffer;
+ 	cpu_trace_image.header.capacity = P4_TRC_CAPACITY;
+ 	cpu_trace_image.header.syscall = role == P4_TRC_READ ? __NR_read : __NR_ioctl;
++#ifdef CONFIG_ESP32P4_IPC_CPU_TRACE_RETAINED
++	if (cpu_trace_active) {
++		cpu_trace_image.header.cursor = buffer;
++		cpu_trace_image.header.reserved[0] = recorder->header.generation;
++		cpu_trace_image.header.magic = P4_IPC_CPU_TRACE_ACTIVE;
++		if (esp32p4_trace_sram_commit())
++			return;
++	}
++#endif
++	get_task_struct(current);
++	cpu_trace_task = current;
+ 	cpu_trace_running = true;
+ 	writel(P4_TRC_ON, p4_trc_reg(P4_TRC_TRIGGER));
+ }
+@@ -215,6 +232,12 @@
+ 			(fifo & (P4_TRC_EMPTY | P4_TRC_WORK_MASK)) == P4_TRC_EMPTY,
+ 			1, 1000);
+ 	cpu_trace_running = false;
++#ifdef CONFIG_ESP32P4_IPC_CPU_TRACE_RETAINED
++	if (cpu_trace_active) {
++		cpu_trace_image.header.magic = 0;
++		esp32p4_trace_sram_commit();
++	}
++#endif
+ 	cursor = readl(p4_trc_reg(P4_TRC_CURSOR));
+ 	interrupts = readl(p4_trc_reg(P4_TRC_INTR_RAW));
+ 	if (!matched || result || interrupts & P4_TRC_LOSS ||
+@@ -419,8 +442,12 @@
+ {
+ #ifdef CONFIG_ESP32P4_IPC_CPU_TRACE
+ 	if (cpu_trace_running && current == cpu_trace_task &&
+-	    regs->epc == cpu_trace_image.header.ecall && regs->a7 == cpu_trace_image.header.syscall)
+-		p4_cpu_trace_stop(true);
++	    regs->epc == cpu_trace_image.header.ecall && regs->a7 == cpu_trace_image.header.syscall) {
++#ifdef CONFIG_ESP32P4_IPC_CPU_TRACE_RETAINED
++		if (!cpu_trace_active)
++#endif
++			p4_cpu_trace_stop(true);
++	}
+ #endif
+ 	if (!armed || current != producer || regs->a7 != __NR_read)
+ 		return;
+@@ -435,6 +462,18 @@
+ {
+ 	u32 generation = current->thread.ipc_flat_generation;
+ 
++#ifdef CONFIG_ESP32P4_IPC_CPU_TRACE_RETAINED
++	/* The filter has closed. Keep the encoder armed across RWDT. */
++	if (cpu_trace_running && cpu_trace_active && current == cpu_trace_task &&
++	    regs->epc == cpu_trace_image.header.ecall + 4 &&
++	    regs->a7 == cpu_trace_image.header.syscall) {
++		cpu_trace_image.header.cursor = readl(p4_trc_reg(P4_TRC_CURSOR));
++		cpu_trace_image.header.fifo = readl(p4_trc_reg(P4_TRC_FIFO));
++		cpu_trace_image.header.interrupts = readl(p4_trc_reg(P4_TRC_INTR_RAW));
++		cpu_trace_image.header.reserved[1]++;
++		esp32p4_trace_sram_commit();
++	}
++#endif
+ 	if (generation) {
+ 		current->thread.ipc_flat_generation = 0;
+ 		if (armed && generation == recorder->header.generation)
+@@ -460,6 +499,9 @@
+ 	int result = 0;
+ #ifdef CONFIG_ESP32P4_IPC_CPU_TRACE
+ 	enum p4_cpu_trace_role next_role = P4_TRC_NONE;
++#ifdef CONFIG_ESP32P4_IPC_CPU_TRACE_RETAINED
++	bool next_active = false;
++#endif
+ #endif
+ 
+ 	if (!capable(CAP_SYS_ADMIN))
+@@ -477,6 +519,12 @@
+ 		next_role = P4_TRC_READ;
+ 	else if (!strcmp(command, "ioctl"))
+ 		next_role = P4_TRC_IOCTL;
++#ifdef CONFIG_ESP32P4_IPC_CPU_TRACE_RETAINED
++	if (!strcmp(command, "read+") || !strcmp(command, "ioctl+")) {
++		next_role = command[0] == 'r' ? P4_TRC_READ : P4_TRC_IOCTL;
++		next_active = true;
++	}
++#endif
+ 	valid |= next_role != P4_TRC_NONE;
+ #endif
+ 	if (!valid)
+@@ -508,6 +556,9 @@
+ #ifdef CONFIG_ESP32P4_IPC_CPU_TRACE
+ 		cpu_trace_valid = false;
+ 		cpu_trace_role = next_role;
++#ifdef CONFIG_ESP32P4_IPC_CPU_TRACE_RETAINED
++		cpu_trace_active = next_active;
++#endif
+ #endif
+ 		WRITE_ONCE(armed, true);
+ 	} else if (armed) {
+diff --git a/arch/riscv/kernel/traps.c b/arch/riscv/kernel/traps.c
+--- a/arch/riscv/kernel/traps.c
++++ b/arch/riscv/kernel/traps.c
+@@ -337,6 +337,10 @@
+ 
+ 		riscv_v_vstate_discard(regs);
+ 
++#ifdef CONFIG_ESP32P4_IPC_CPU_TRACE_RETAINED
++		asm volatile(".globl p4_ipc_cpu_trace_window_end\n"
++			     "p4_ipc_cpu_trace_window_end:" ::: "memory");
++#endif
+ 		syscall = syscall_enter_from_user_mode(regs, syscall);
+ 
+ 		add_random_kstack_offset();
