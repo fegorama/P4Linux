@@ -824,3 +824,43 @@ unambiguous wrap witness before interpreting a missing producer
 packet as a trap-delivery failure. Repeat bounded stalled captures
 only after these coverage controls pass; preserve the unchanged
 Linux image and the separate event and deadline stop evidence.
+
+## Stable-profile producer TRACE control, 2026-12-15
+
+The isolated control in
+`backups/phase5-ipc-trace-stable-producer-control.5/` reused the
+44-slot stable-PC observer, recorder trigger, TRACE configuration,
+decoder and exact Linux P4IMG from the preceding profile. Only the
+LP event stop changed from consumer read entry (`0x0702`) to the
+producer's first one-byte pipe write entry (`0x0704`). The host gate
+checked the producer PID, event commit, one-byte argument and the
+first two vector instructions. A corrected host parser treated
+written bytes after the stopped head as evidence of a wrap when
+cursor polling missed one. The candidate built with all four native
+options enabled. Static preflight passed the 460-byte LP stack
+margin, disjoint TRACE SRAM, RV32 P4IMG and synthetic producer gate.
+
+On the physical ESP32-P4, the one-byte pipeline completed. Producer
+and consumer vector counters returned 1/1 and 2/2. LP armed TRACE on
+the producer user-return event 20 and stopped on its write-entry
+event 21 at LP sequence 6. The retained 16 KiB copy matched the LP
+checksum `0xe1754a72`, with FIFO empty, no raw overflow interrupt,
+one observed cursor wrap and written bytes after the stopped head.
+The decoder recovered the cause-8 trap at producer read EPC
+`0x49204240`, handler `0x481825c0` and the first two vector
+instructions without an intervening gap. Producer TRACE coverage is
+**PASS** for this one-byte control. The observed cursor wrap and
+the independent initialized-buffer suffix agree in this run;
+whether a zero observed count in another run conceals additional
+laps remains a limitation. The five original flash digests and
+Linux UART shell were restored and verified. QEMU was **NOT TESTED**.
+The archive's 78-file `physical-evidence.sha256` manifest passed.
+
+This control establishes that the same diagnostic TRACE configuration
+can capture a producer prefix when the LP closes the window at the
+first write. It does not retroactively attribute the final producer
+ECALL in the earlier stalled 64 KiB capture. The next bounded trial
+should snapshot producer and consumer vector counters at the stable
+LP stop, then compare that snapshot with the retained TRACE and the
+post-RWDT counters. This distinguishes a missing trap-entry marker
+at the stop from later execution after TRACE was closed.

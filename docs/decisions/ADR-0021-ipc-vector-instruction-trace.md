@@ -229,6 +229,17 @@ stop. The stop mechanism is qualified for the stalled run, while
 producer TRACE coverage and the final IPC cause remain open.
 [Stable-stop result](../validation/esp32p4/ipc-trace-cause.md#native-stable-producer-pc-lp-stop-2026-12-15)
 
+The same 44-slot observer and TRACE configuration then passed a
+bounded one-byte producer read-prefix control when LP stopped on
+the first producer pipe write entry. The stopped 16 KiB ring had
+one directly observed wrap and an independently written suffix;
+its decoded stream contained the producer ECALL and first two vector
+instructions. This qualifies packet capture for that control, but
+does not identify the producer's final trap in the earlier stalled
+64 KiB run. Compare vector counters at the stable LP stop with the
+stopped stream and post-RWDT counters in the next trial.
+[Producer control](../validation/esp32p4/ipc-trace-cause.md#stable-profile-producer-trace-control-2026-12-15)
+
 ## References
 
 - [ADR-0020](ADR-0020-ipc-entry-checkpoint.md)

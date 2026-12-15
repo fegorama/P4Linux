@@ -182,3 +182,11 @@ offline correction, and a second 64 KiB run completed without
 exercising this stop. The decision does not establish final producer
 trap delivery or packet retention.
 [Stable-stop result](../validation/esp32p4/ipc-trace-cause.md#native-stable-producer-pc-lp-stop-2026-12-15)
+
+A same-configuration one-byte producer control later stopped on the
+first producer write entry, retained a checksum-valid 16 KiB stream
+and decoded the producer read ECALL/vector prefix. The LP observed
+one cursor wrap, corroborated by the initialized ring's written
+suffix. This validates the producer control window; it does not
+change the stalled run's unresolved final-trap attribution.
+[Producer control](../validation/esp32p4/ipc-trace-cause.md#stable-profile-producer-trace-control-2026-12-15)

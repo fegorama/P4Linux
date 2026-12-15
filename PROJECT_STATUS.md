@@ -621,6 +621,27 @@ the absent producer packet as evidence about trap delivery. Retain
 the unchanged Linux image, the 44-slot LP context ring and the
 separate one-byte consumer control.
 
+**Producer TRACE control, 2026-12-15.** A temporary 44-slot LP
+profile stopped at the first one-byte producer write entry. The
+physical pipeline, producer and consumer vector counters, matched
+Flight Recorder stop event, 16 KiB checksum and attributed producer
+read ECALL plus first two vector instructions were **PASS**. One
+cursor wrap was directly observed and confirmed by written bytes
+after the stopped head. Static preflight passed with a 460-byte LP
+stack margin. The same Linux P4IMG was reused; the five original
+flash digests and Linux shell were restored. This qualifies
+producer TRACE coverage for the bounded one-byte window. The
+stalled 64 KiB producer prefix remains **FAIL** in its prior
+capture, and the IPC cause remains **INCONCLUSIVE**. QEMU was
+**NOT TESTED**.
+[Physical evidence](docs/validation/esp32p4/ipc-trace-cause.md#stable-profile-producer-trace-control-2026-12-15)
+
+**Next development step.** Retain producer and consumer vector
+counters at the stable LP stop in a bounded stalled 64 KiB trial.
+Compare those counters with the stopped TRACE and the post-RWDT
+state to establish whether a missing entry marker precedes TRACE
+closure or occurs later.
+
 **Git handover.** The retained trace baseline is `0a1f894`, following
 the Phase 5 release baseline `84c7145` (`v0.21.0-rc.1`). The primary
 tree carries the opt-in LP and CPU TRACE diagnostics, experimental
