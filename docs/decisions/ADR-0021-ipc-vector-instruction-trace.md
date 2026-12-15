@@ -249,7 +249,12 @@ producer packet to an interval with no recorded producer vector
 entry, but does not establish whether the ECALL was taken. The
 initial host parser rejected the physical run due to a wrong
 recorder generation offset; corrected offline analysis of the
-unchanged records qualified the counter snapshot.
+unchanged records qualified the counter snapshot. Existing reset
+and LP records do not include CPU0 `mstatus` or `mcause`, so the
+absence of a producer TRACE packet cannot distinguish an untaken
+ECALL from a stall before the vector marker. The next control must
+first regress the archived snapshot source in the normal one-byte
+profile.
 [Stable-stop counters](../validation/esp32p4/ipc-trace-cause.md#vector-counters-at-stable-lp-stop-2026-12-15)
 
 ## References

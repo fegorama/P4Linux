@@ -198,5 +198,9 @@ stable, and the post-RWDT counters matched. A 43-slot ring preserved
 the audited LP stack margin. This qualifies the scoped stop-time
 snapshot; it does not identify the hardware cause of the stalled
 producer ECALL. Two other trials completed and did not exercise the
-snapshot.
+snapshot. The implementation is archived in an isolated profile;
+its normal event-stop one-byte regression and versioned integration
+remain NOT TESTED. The 364-byte LP stack margin is only 12 bytes
+above the static minimum and requires another audit after any
+layout or toolchain change.
 [Stable-stop counters](../validation/esp32p4/ipc-trace-cause.md#vector-counters-at-stable-lp-stop-2026-12-15)

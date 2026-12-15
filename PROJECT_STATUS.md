@@ -636,8 +636,9 @@ capture, and the IPC cause remains **INCONCLUSIVE**. QEMU was
 **NOT TESTED**.
 [Physical evidence](docs/validation/esp32p4/ipc-trace-cause.md#stable-profile-producer-trace-control-2026-12-15)
 
-**Next development step.** Retain producer and consumer vector
-counters at the stable LP stop in a bounded stalled 64 KiB trial.
+**Next step identified at the preceding checkpoint.** Retain
+producer and consumer vector counters at the stable LP stop in a
+bounded stalled 64 KiB trial.
 Compare those counters with the stopped TRACE and the post-RWDT
 state to establish whether a missing entry marker precedes TRACE
 closure or occurs later.
@@ -661,19 +662,54 @@ were restored. QEMU was **NOT TESTED**.
 The counter-snapshot source remains in the isolated local archive;
 its normal event-stop regression and integration are **NOT TESTED**.
 
-**Next development step.** The retained reset and LP records contain
-PC, SP and last-PC-before-exception, but no CPU0 `mstatus` or
-`mcause`. Design and qualify a documented witness before the
-existing vector counter update to distinguish an untaken producer
-ECALL from a stall during early trap entry. Preserve the unchanged
-Linux workload and a positive one-byte timing control.
+**Session closeout, 2026-12-15.** Phase 5 remains active. The latest
+scoped physical validation is the stable-stop vector snapshot in the
+isolated 43-slot LP profile. The corrected build and static preflight
+passed with a 364-byte LP stack margin. An earlier 44-slot candidate
+failed the 352-byte stack gate at 340 bytes and was not flashed.
+Two physical 64 KiB runs completed; the third stalled and retained
+matching producer `9/9/0` and consumer `9/8/0x49504240` snapshots
+at LP stop and after RWDT. The scoped snapshot and stop are **PASS**.
+The stalled producer TRACE prefix is **FAIL** for that capture; the
+IPC root cause remains **INCONCLUSIVE**. The as-run host capture
+failed because it read the recorder generation from the capacity
+field. A corrected offline parser passed on the unchanged records;
+the initial failure remains recorded. The unchanged Linux P4IMG was
+used, all five flash regions and the Linux UART shell were restored,
+and the 119-file evidence manifest verified. QEMU was **NOT TESTED**.
 
-**Git handover.** The retained trace baseline is `0a1f894`, following
-the Phase 5 release baseline `84c7145` (`v0.21.0-rc.1`). The primary
-tree carries the opt-in LP and CPU TRACE diagnostics, experimental
-kernel patches and their validation records. The separate
-`p4linux-dev` tree remains at `35b257738` with local changes; it is
-not part of the primary tree's commit. Generated firmware, raw board
+**Limitations and risks.** The snapshot implementation remains in an
+ignored local archive; the normal event-stop profile with its
+43-slot layout has not had a one-byte hardware regression. The LP
+stack margin is only 12 bytes above the static threshold, so any
+toolchain or layout change needs a fresh audit. The added LP reads
+were not separately measured for timing interference. Current reset
+and LP records have PC, SP and last-PC-before-exception, but no CPU0
+`mstatus` or `mcause`. The precise failure point before the producer
+vector entry marker remains unresolved. The local raw captures and
+firmware are excluded from Git; their archive manifests are the
+reproducibility record on ARES.
+
+**Next development step.** Build the normal event-stop profile with
+the archived 43-slot counter-snapshot source and rerun its one-byte
+control on the unchanged Linux image. Require the 352-byte LP stack
+margin, both role vector counters, the consumer TRACE prefix and
+restored flash digests. Preserve the separate producer write-entry
+prefix control as its scoped baseline. Integrate the source only
+after the normal profile passes. Then design a documented witness
+before the current vector counter update to distinguish an untaken
+producer ECALL from a stall during early trap entry.
+
+**Git handover.** The primary branch `feature/esp32p4-busybox` is at
+`dd61428`, one commit ahead of `origin/feature/esp32p4-busybox` at
+the session closeout. The retained trace baseline is `0a1f894`,
+following the Phase 5 release baseline `84c7145` (`v0.21.0-rc.1`).
+The primary tree carries opt-in LP and CPU TRACE diagnostics,
+experimental kernel patches and validation records. The separate
+`p4linux-dev` tree remains at `35b257738` with local changes and
+requires separate review. The unstaged deletion of the
+`kernelclearclear` gitlink and untracked `.continueignore` are outside
+the proposed documentation commit. Generated firmware, raw board
 captures and recovery images remain in ignored local archives.
 
 ## DEBUG95 cycle baseline

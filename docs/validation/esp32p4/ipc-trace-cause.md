@@ -928,12 +928,6 @@ normal event-stop profile with these additional fields and a
 one-byte regression is **NOT TESTED**; integrate the source only
 after that regression and a fresh stack audit.
 
-Next: inspect the saved CPU0 privilege and exception state at the
-stalled read EPC using existing retained evidence before adding a
-new probe. Any new probe must distinguish failure to take the
-producer ECALL from a stall before the vector entry marker without
-changing the Linux workload or relying on post-RWDT TRACE head state.
-
 The existing attempt-3 reset output records the CPU0 saved PC but no
 CPU0 `mstatus` or `mcause`. All 43 later LP samples contain PC and
 PC-after `0x49204240`, SP `0x4928ddc0` and last-PC-before-exception
@@ -943,4 +937,16 @@ defines CPU0 recorded PC, SP and last-PC-before-exception registers,
 but no recorded `mstatus` or `mcause` field. The next probe therefore
 needs a documented way to observe trap entry before the existing
 vector counter update, with a separate positive control for timing
-and noninterference.
+and noninterference. The additional LP reads were not separately
+measured for timing interference; the stopped 16 KiB copy and the
+post-RWDT recorder passed their integrity checks in the stalled run.
+
+Next: compile the archived snapshot source with the normal event
+stop enabled, repeat its one-byte control with both role counters
+and a consumer TRACE prefix on the unchanged Linux image, and
+recheck the 352-byte LP stack gate. Preserve the separate producer
+write-entry prefix control as its scoped baseline. Only then
+integrate that source into the versioned loader. A later
+trap-entry probe must distinguish failure to take the producer ECALL
+from a stall before the current vector marker without relying on the
+post-RWDT TRACE head.
