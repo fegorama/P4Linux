@@ -864,3 +864,83 @@ should snapshot producer and consumer vector counters at the stable
 LP stop, then compare that snapshot with the retained TRACE and the
 post-RWDT counters. This distinguishes a missing trap-entry marker
 at the stop from later execution after TRACE was closed.
+
+## Vector counters at stable LP stop, 2026-12-15
+
+The isolated diagnostic in
+`backups/phase5-ipc-trace-native-stop-counters.OrkEam/` extends only
+the temporary stable-only LP profile. Immediately after `TRACE_OFF`,
+the LP reads each role's retained entered, returned and pending words
+twice, with fences between passes. It also retains the recorder
+generation before and after the reads, then checks the producer PC
+and reset cause again. UART export happens after RWDT. This gives a
+bounded snapshot before the FIFO drain; the two passes reveal a
+changing role state rather than treating a mixed read as atomic.
+The original 44-slot candidate failed the static stack gate at
+340 bytes and was **not flashed**. Reducing the context ring to
+43 slots gave 364 bytes, above the 352-byte minimum. The corrected
+candidate built with the four required IDF options, passed P4IMG and
+layout checks, and passed synthetic host checks including generation
+mismatch rejection. The 12-byte margin above the static threshold
+must be rechecked for any new compiler or LP layout. The Linux P4IMG
+retained SHA-256
+`f7e0567ceda98d9b4785b339bd41af379ed4cba83133cb4fe8b7d3e13e73bc40`.
+
+The bounded physical run used three 64 KiB attempts under one
+temporary flash. Attempts 1 and 2 completed the transfer and stopped
+at the sequence-1200 fallback. They are **PASS** for functional
+completion and **NOT TESTED** for the stable counter snapshot.
+Attempt 3 stalled, stopped TRACE with reason 3 at LP sequence 16,
+and recorded ten producer-PC matches. The 16 KiB copy had cursor
+`0x4ff17b90`, one observed wrap, empty FIFO, no raw overflow and
+checksum `0x4e1b53f8`. The two role snapshots were identical:
+
+| Role | At LP stop: entered / returned / pending | After RWDT: entered / returned / pending |
+| --- | --- | --- |
+| Producer | `9 / 9 / 0` in both passes | `9 / 9 / 0` |
+| Consumer | `9 / 8 / 0x49504240` in both passes | `9 / 8 / 0x49504240` |
+
+The recorder generation was `1/1` across the snapshot, the second
+PC read was `0x49204240`, and the reset cause was POWERON (`1`). All
+43 later LP context samples and the ROM saved PC were at that
+producer read EPC. The stopped TRACE decoded one consumer read
+ECALL/vector prefix and no attributable producer prefix. The scoped
+counter snapshot and stable LP stop are **PASS** for this stalled
+run. Producer prefix attribution is **FAIL** for this capture and
+the IPC cause remains **INCONCLUSIVE**. The counters establish that
+no new producer vector entry marker was recorded between LP stop
+and RWDT. They do not distinguish a trap that was never taken from
+execution stalled before the entry marker.
+
+The as-run host parser rejected attempt 3 because it read the
+recorder capacity at byte offset 20 as though it were the generation;
+the ABI places generation at offset 24. The original parser is
+preserved as `capture_cause_initial.py`. A corrected offline
+reanalysis of the unchanged UART and recorder records produced
+`offline-analysis.json` for all three attempts. The original
+automated capture gate remains **FAIL**; its corrected offline
+counter and TRACE analysis is **PASS** for the scoped snapshot.
+The five original flash digests and the Linux UART shell were
+restored and verified. QEMU was **NOT TESTED**. The archive's
+119-file `physical-evidence.sha256` manifest passed.
+The counter-snapshot source remains in this isolated archive. The
+normal event-stop profile with these additional fields and a
+one-byte regression is **NOT TESTED**; integrate the source only
+after that regression and a fresh stack audit.
+
+Next: inspect the saved CPU0 privilege and exception state at the
+stalled read EPC using existing retained evidence before adding a
+new probe. Any new probe must distinguish failure to take the
+producer ECALL from a stall before the vector entry marker without
+changing the Linux workload or relying on post-RWDT TRACE head state.
+
+The existing attempt-3 reset output records the CPU0 saved PC but no
+CPU0 `mstatus` or `mcause`. All 43 later LP samples contain PC and
+PC-after `0x49204240`, SP `0x4928ddc0` and last-PC-before-exception
+`0x4920423c`; these registers do not identify the current privilege
+mode or exception cause. The local ESP-IDF `assist_debug_reg.h`
+defines CPU0 recorded PC, SP and last-PC-before-exception registers,
+but no recorded `mstatus` or `mcause` field. The next probe therefore
+needs a documented way to observe trap entry before the existing
+vector counter update, with a separate positive control for timing
+and noninterference.

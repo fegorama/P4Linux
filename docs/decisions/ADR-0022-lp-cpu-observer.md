@@ -190,3 +190,13 @@ one cursor wrap, corroborated by the initialized ring's written
 suffix. This validates the producer control window; it does not
 change the stalled run's unresolved final-trap attribution.
 [Producer control](../validation/esp32p4/ipc-trace-cause.md#stable-profile-producer-trace-control-2026-12-15)
+
+The LP observer subsequently retained two vector-counter passes at
+the stable producer-PC stop in one stalled 64 KiB run. Both passes,
+the recorder generation, a second PC read and the reset cause were
+stable, and the post-RWDT counters matched. A 43-slot ring preserved
+the audited LP stack margin. This qualifies the scoped stop-time
+snapshot; it does not identify the hardware cause of the stalled
+producer ECALL. Two other trials completed and did not exercise the
+snapshot.
+[Stable-stop counters](../validation/esp32p4/ipc-trace-cause.md#vector-counters-at-stable-lp-stop-2026-12-15)

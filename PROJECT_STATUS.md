@@ -642,6 +642,32 @@ Compare those counters with the stopped TRACE and the post-RWDT
 state to establish whether a missing entry marker precedes TRACE
 closure or occurs later.
 
+**Stable-stop vector snapshot, 2026-12-15.** A temporary 43-slot LP
+candidate passed build and static preflight with a 364-byte stack
+margin; an initial 44-slot candidate failed the 352-byte stack gate
+at 340 bytes and was not flashed. Two physical 64 KiB attempts
+completed; the third stalled and stopped TRACE at sequence 16 after
+ten producer-EPC samples. Both LP counter passes and the post-RWDT
+state agreed: producer entered/returned `9/9`, pending `0`;
+consumer `9/8`, pending `0x49504240`. No new producer entry marker
+appeared between stop and reset. The checksum-valid TRACE retained
+one consumer prefix and no producer prefix. Snapshot and stable
+stop are scoped **PASS**; producer TRACE attribution is **FAIL** and
+the IPC cause remains **INCONCLUSIVE**. The as-run parser failed due
+to a wrong recorder generation offset; corrected offline analysis
+of unchanged records passed. Five flash digests and the Linux shell
+were restored. QEMU was **NOT TESTED**.
+[Physical evidence](docs/validation/esp32p4/ipc-trace-cause.md#vector-counters-at-stable-lp-stop-2026-12-15)
+The counter-snapshot source remains in the isolated local archive;
+its normal event-stop regression and integration are **NOT TESTED**.
+
+**Next development step.** The retained reset and LP records contain
+PC, SP and last-PC-before-exception, but no CPU0 `mstatus` or
+`mcause`. Design and qualify a documented witness before the
+existing vector counter update to distinguish an untaken producer
+ECALL from a stall during early trap entry. Preserve the unchanged
+Linux workload and a positive one-byte timing control.
+
 **Git handover.** The retained trace baseline is `0a1f894`, following
 the Phase 5 release baseline `84c7145` (`v0.21.0-rc.1`). The primary
 tree carries the opt-in LP and CPU TRACE diagnostics, experimental

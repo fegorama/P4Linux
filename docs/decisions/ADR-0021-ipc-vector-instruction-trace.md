@@ -240,6 +240,18 @@ does not identify the producer's final trap in the earlier stalled
 stopped stream and post-RWDT counters in the next trial.
 [Producer control](../validation/esp32p4/ipc-trace-cause.md#stable-profile-producer-trace-control-2026-12-15)
 
+In a later stalled 64 KiB run, two LP reads at the stable producer
+EPC found the producer vector counters at 9/9 with no pending EPC;
+the post-RWDT state was identical. The consumer remained at 9/8
+with its read EPC pending. A valid stopped TRACE copy held one
+consumer prefix and no producer prefix. This narrows the missing
+producer packet to an interval with no recorded producer vector
+entry, but does not establish whether the ECALL was taken. The
+initial host parser rejected the physical run due to a wrong
+recorder generation offset; corrected offline analysis of the
+unchanged records qualified the counter snapshot.
+[Stable-stop counters](../validation/esp32p4/ipc-trace-cause.md#vector-counters-at-stable-lp-stop-2026-12-15)
+
 ## References
 
 - [ADR-0020](ADR-0020-ipc-entry-checkpoint.md)
